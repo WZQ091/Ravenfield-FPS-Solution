@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <RavenfieldDir Condition="'$(RavenfieldDir)' == ''">$(MSBuildProgramFiles32)\Steam\steamapps\common\Ravenfield</RavenfieldDir>
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+    <FrameworkPathOverride>$(RavenfieldDir)\ravenfield_Data\Managed</FrameworkPathOverride>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\RealBotSample.cs" Link="RealBotSample.cs" />
+    <Compile Include="..\RealBotSnapshot.cs" Link="RealBotSnapshot.cs" />
+    <Compile Include="..\BotSnapshotDatagrams.cs" Link="BotSnapshotDatagrams.cs" />
+  </ItemGroup>
+</Project>
