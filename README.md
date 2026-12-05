@@ -1,21 +1,20 @@
-# Ravenfield FPS Solution （AI Slop)
+[English](./README-zh.md) | **中文**
 
-需要两台电脑，一台用来当客户端，一台用来当伺服器端，让伺服器端来运算bot然后把数据传回客户端，类似于经典游戏伺服器的运作原理，从而解决了Ravenfield只允许单核心运算bot导致的低帧问题。
+# Ravenfield FPS Solution (AI Slop)
 
-## 安装
+Requires two PCs—one acting as the Client and one as the Server—so the Server handles bot simulation and sends the data back to the Client. Similar to how classic dedicated game servers work, this bypasses Ravenfield's single-core bot calculation bottleneck and helps fix low FPS.
 
-1. 两台电脑先安装适用于 Ravenfield 的 BepInEx 5核心。
-2. 将同一版 `Ravenfield.BotDiagnostics.dll` 放进两端游戏目录的 `BepInEx\plugins\`。
-3. 启动游戏一次，(可忽略）让插件产生 `BepInEx\config\local.ravenfield.botdiagnostics.cfg`。在两端各自设定 `[PlayerTest] PeerIPv4` 为对方的区网 IP。
-4. 在游戏主菜单按 F10 可打开本插件菜单，分别选择 Client 和 Server，或者可选不使用本插件，选择后重启游戏。
-5. 在本插件菜单里，服务端可指定端口，客户端可指定连接IP以及端口，配置好后由客户端来同步伺服器的设置，以及开始游戏。
+## Installation
 
-## 编译
+1. Install BepInEx 5 for Ravenfield on both PCs.
+2. Place the same version of `Ravenfield.BotDiagnostics.dll` into `BepInEx\plugins\` inside the game folder on both machines.
+3. Launch the game once (optional) so the plugin generates `BepInEx\config\local.ravenfield.botdiagnostics.cfg`. On each machine, set `[PlayerTest] PeerIPv4` to the other machine's LAN IP address.
+4. Press `F10` on the main menu to open the plugin menu, select **Client** on one PC and **Server** on the other (or choose to disable the plugin), then restart the game.
+5. In the plugin menu, the Server can set the port, and the Client can set the target IP and port. Once configured, use the Client to sync the Server's settings and start the match.
 
-需要 .NET SDK，以及本机安装的 Ravenfield 和 BepInEx。若游戏不在 Steam 的预设位置，指定你的游戏目录：
+## Building
+
+Requires the .NET SDK, along with a local installation of Ravenfield and BepInEx. If the game is not in the default Steam directory, specify your game path:
 
 ```powershell
 dotnet build Ravenfield.BotDiagnostics.csproj -c Release '-p:RavenfieldDir=X:\SteamLibrary\steamapps\common\Ravenfield'
-```
-
-输出位于 `bin/Release/net48/Ravenfield.BotDiagnostics.dll`。 `BotSender/` 和 `BotReceiver/` 是可选的命令列工具。
