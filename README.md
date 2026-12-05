@@ -1,4 +1,4 @@
-[English](./README-zh.md) | **中文**
+[中文](./README-zh.md) |
 
 # Ravenfield FPS Solution (AI Slop)
 
