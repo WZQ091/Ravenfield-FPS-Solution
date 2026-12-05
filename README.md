@@ -4,7 +4,7 @@
 
 # Ravenfield FPS Solution (AI Slop)
 
-Requires two PCs—one acting as the Client and one as the Server—so the Server handles bot simulation and sends the data back to the Client. Similar to how classic dedicated game servers work, this bypasses Ravenfield's single-core bot calculation bottleneck and helps fix low FPS.
+Requires two PCs and two steam account has Ravenfield. one acting as the Client and one as the Server—so the Server handles bot simulation and sends the data back to the Client. Similar to how classic dedicated game servers work, this bypasses Ravenfield's single-core bot calculation bottleneck and helps fix low FPS.
 
 ## Installation
 
