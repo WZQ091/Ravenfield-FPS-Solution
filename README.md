@@ -1,20 +1,21 @@
-# Ravenfield Bot Diagnostics
+# Ravenfield FPS Solution （AI Slop)
 
-將 Ravenfield 的 Bot 模擬放在第二台電腦執行。玩家端可在 F10 選單切換 Server、Client 或 Normal Play。
+需要两台电脑，一台用来当客户端，一台用来当伺服器端，让伺服器端来运算bot然后把数据传回客户端，类似于经典游戏伺服器的运作原理，从而解决了Ravenfield只允许单核心运算bot导致的低帧问题。
 
-## 安裝
+## 安装
 
-1. 兩台電腦先安裝適用於 Ravenfield 的 BepInEx 5。
-2. 將同一版 `Ravenfield.BotDiagnostics.dll` 放進兩端遊戲目錄的 `BepInEx\plugins\`。
-3. 啟動遊戲一次，讓插件產生 `BepInEx\config\local.ravenfield.botdiagnostics.cfg`。在兩端各自設定 `[PlayerTest] PeerIPv4` 為對方的區網 IP。
-4. 在 F10 分別選擇 Client 和 Server，重啟遊戲。由 Client 連線並在 Instant Action 同步設定後開局。
+1. 两台电脑先安装适用于 Ravenfield 的 BepInEx 5核心。
+2. 将同一版 `Ravenfield.BotDiagnostics.dll` 放进两端游戏目录的 `BepInEx\plugins\`。
+3. 启动游戏一次，(可忽略）让插件产生 `BepInEx\config\local.ravenfield.botdiagnostics.cfg`。在两端各自设定 `[PlayerTest] PeerIPv4` 为对方的区网 IP。
+4. 在游戏主菜单按 F10 可打开本插件菜单，分别选择 Client 和 Server，或者可选不使用本插件，选择后重启游戏。
+5. 在本插件菜单里，服务端可指定端口，客户端可指定连接IP以及端口，配置好后由客户端来同步伺服器的设置，以及开始游戏。
 
-## 編譯
+## 编译
 
-需要 .NET SDK，以及本機安裝的 Ravenfield 和 BepInEx。若遊戲不在 Steam 的預設位置，指定你的遊戲目錄：
+需要 .NET SDK，以及本机安装的 Ravenfield 和 BepInEx。若游戏不在 Steam 的预设位置，指定你的游戏目录：
 
 ```powershell
-dotnet build Ravenfield.BotDiagnostics.csproj -c Release '-p:RavenfieldDir=D:\SteamLibrary\steamapps\common\Ravenfield'
+dotnet build Ravenfield.BotDiagnostics.csproj -c Release '-p:RavenfieldDir=X:\SteamLibrary\steamapps\common\Ravenfield'
 ```
 
-輸出位於 `bin/Release/net48/Ravenfield.BotDiagnostics.dll`。 `BotSender/` 和 `BotReceiver/` 是可選的命令列工具。
+输出位于 `bin/Release/net48/Ravenfield.BotDiagnostics.dll`。 `BotSender/` 和 `BotReceiver/` 是可选的命令列工具。
