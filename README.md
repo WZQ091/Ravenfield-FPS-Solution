@@ -13,7 +13,7 @@ Requires two PCs and two steam account has Ravenfield. one acting as the Client 
 5. In the plugin menu, the Server can set the port, and the Client can set the target IP and port. Once configured, use the Client to sync the Server's settings and start the match.
 
 # Info:
-I have no coding skills. I only made this because I was fed up with the low frame rate after adding many mods to the game. I know the AI ​​slop is terrible, but I'm not someone who can learn coding skills. I apologize for saying I wanted to give up before. This project is being implemented using ChatGPT Pro borrowed from a friend. If he's still willing to let me use 70% of the usage to improve the tool, I will continue to try to fix some AI slop made bugs. If he refuses to let me use his ChatGPT Plus, then there's nothing I can do, and this project will not be updated.
+I have no coding skills. I only made this because I was fed up with the low frame rate after adding many mods to the game. I know the AI ​​slop is terrible, but I'm not someone who can learn coding skills.This project is being implemented using ChatGPT Pro borrowed from a friend. If he's still willing to let me use 70% of the usage to improve the tool, I will continue to try to fix some AI slop made bugs. If he refuses to let me use his ChatGPT Plus, then there's nothing I can do, and this project will not be updated.
 
 ## Building
 
