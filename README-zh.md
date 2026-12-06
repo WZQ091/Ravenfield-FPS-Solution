@@ -20,5 +20,5 @@ dotnet build Ravenfield.BotDiagnostics.csproj -c Release '-p:RavenfieldDir=X:\St
 
 输出位于 `bin/Release/net48/Ravenfield.BotDiagnostics.dll`。 `BotSender/` 和 `BotReceiver/` 是可选的命令列工具。
 
-我想说:
+# 我想说:
 我没任何code技能，我只是受够了这个游戏加多mods之后的低帧问题，才会做这个工具，我知道AI写的东西观感很恶劣，但是我不是能掌握写代码技能的人。抱歉之前说要放弃的想法，这个专案依靠我从我朋友那借的ChatGPT Pro来实现，如果他还愿意让我烧掉70%的用量来完善这个工具的话，我会继续尝试修补，如果他拒绝让我再使用的话，那我也没办法，此专案就不会更新。
