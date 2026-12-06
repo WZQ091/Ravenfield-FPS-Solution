@@ -7,7 +7,7 @@ using UnityEngine;
 
 namespace Ravenfield.BotDiagnostics
 {
-    [BepInPlugin(PluginId, "Ravenfield Bot Diagnostics", "0.45.15")]
+    [BepInPlugin(PluginId, "Ravenfield Bot Diagnostics", "0.45.26")]
     public sealed class BotDiagnosticsPlugin : BaseUnityPlugin
     {
         private const string PluginId = "local.ravenfield.botdiagnostics";
@@ -125,10 +125,6 @@ namespace Ravenfield.BotDiagnostics
                                 new[] { typeof(Vehicle), typeof(DamageInfo) }, postfix: true);
                             shotSender = hostSender;
                             Patch("GameManager", "StartGame", nameof(OnHostMatchLoaded), Type.EmptyTypes, postfix: true);
-                            Patch("Actor", "SpawnAt", nameof(AllowHostActorSpawn),
-                                new[] { typeof(Vector3), typeof(Quaternion), typeof(WeaponManager.LoadoutSet) });
-                            Patch("Actor", "IsReadyToSpawn", nameof(AllowAutomaticRespawn), Type.EmptyTypes);
-                            Patch("AiActorController", "StartAiCoroutines", nameof(AllowAiController), Type.EmptyTypes);
                             autoStartPointMatch = autoStart;
                         }
                         catch (Exception ex)
@@ -144,7 +140,11 @@ namespace Ravenfield.BotDiagnostics
                         receiver = new RemoteBotReceiver(port, Logger);
                         damageReceiver = receiver;
                         Patch("Actor", "CenterPosition", nameof(UseCorpseCenter), Type.EmptyTypes);
+                        Patch("Projectile", "Hit", nameof(ResolveExposedPassengerHit),
+                            new[] { typeof(Ray), typeof(RaycastHit), typeof(bool).MakeByRefType() });
                         Patch("Vehicle", "IsEmpty", nameof(UseRemoteVehicleOccupancy), Type.EmptyTypes);
+                        Patch("Actor", "EnterSeat", nameof(AllowClientSeatEntry),
+                            new[] { typeof(Seat), typeof(bool), typeof(bool) });
                         Patch("TargetTracker", "CanSeeVehicle", nameof(RejectHiddenNativeLockTarget), new[] { typeof(Vehicle) });
                         harmony.Patch(AccessTools.DeclaredMethod(typeof(TargetTracker), "GetSortedTargets"),
                             prefix: new HarmonyMethod(typeof(BotDiagnosticsPlugin), nameof(AddRemoteLockTargets)),
@@ -192,18 +192,20 @@ namespace Ravenfield.BotDiagnostics
                         else
                         {
                             clientPlayerLink = playerLink;
-                            harmony.Patch(AccessTools.DeclaredMethod(typeof(IngameUI), "PollPlayerSquad"),
-                                prefix: new HarmonyMethod(typeof(BotDiagnosticsPlugin), nameof(AddRemoteSquadPanelMembers)),
-                                finalizer: new HarmonyMethod(typeof(BotDiagnosticsPlugin), nameof(RemoveRemoteSquadPanelMembers)));
                             Patch("FpsActorController", "CallToSquad", nameof(ForwardSquadRecruit), Type.EmptyTypes, postfix: true);
                             Patch("FpsActorController", "SquadOrderRegroup", nameof(ForwardSquadRegroup), Type.EmptyTypes, postfix: true);
-                            Patch("FpsActorController", "SquadOrderGoto", nameof(ForwardSquadMove), new[] { typeof(Vector3) }, postfix: true);
+                            Patch("Squad", "PlayerOrderMoveTo", nameof(ForwardSquadMove), new[] { typeof(Vector3) });
+                            Patch("Squad", "Update", nameof(AllowLocalSquadUpdate), Type.EmptyTypes);
+                            Patch("FpsActorController", "SquadOrderEnterVehicle", nameof(ForwardSquadEnterVehicle), new[] { typeof(Vehicle) });
+                            Patch("FpsActorController", "SquadOrderExitVehicle", nameof(ForwardSquadExitVehicle), new[] { typeof(Vehicle) });
+                            Patch("Actor", "CenterPosition", nameof(UseSquadIdentityPosition), Type.EmptyTypes);
                             harmony.Patch(AccessTools.DeclaredMethod(typeof(Actor), "ResupplyHealth"),
                                 prefix: new HarmonyMethod(typeof(BotDiagnosticsPlugin), nameof(CaptureHealthBeforeResupply)),
                                 postfix: new HarmonyMethod(typeof(BotDiagnosticsPlugin), nameof(RecordLocalHealing)));
                             Patch("LoadoutUi", "OnDeployClick", nameof(ConfirmClientDeployment), Type.EmptyTypes);
                             Patch("BattleMode", "DrainTicket", nameof(AllowLocalMatchScoring), new[] { typeof(int) });
                             Patch("PointMatch", "AddScore", nameof(AllowLocalMatchScoring), new[] { typeof(int), typeof(int) });
+                            InstallDominationHooks();
                             Patch("VictoryUi", "EndGame", nameof(AllowLocalVictory), new[] { typeof(int), typeof(bool) });
                             Patch("Actor", "SpawnAt", nameof(AllowClientActorSpawn),
                                 new[] { typeof(Vector3), typeof(Quaternion), typeof(WeaponManager.LoadoutSet) });
@@ -313,8 +315,8 @@ namespace Ravenfield.BotDiagnostics
         {
             GameModeBase mode = GameModeBase.activeGameMode;
             bool lobbyHost = lobby?.HostLaunchInProgress == true;
-            unattendedMatch = ((mode is PointMatch && (autoStartPointMatch || lobbyHost)) ||
-                (mode is BattleMode && lobbyHost)) ? mode : null;
+            unattendedMatch = (mode is PointMatch && autoStartPointMatch) ||
+                (lobbyHost && MatchScoreLink.Supported) ? mode : null;
             unattendedStarted = false;
         }
 
@@ -346,12 +348,19 @@ namespace Ravenfield.BotDiagnostics
             Logger.LogInfo($"Unattended {unattendedMatch.GetType().Name} started; PC1 uses an independent actor.");
         }
 
-        private static bool AllowHostActorSpawn(Actor __instance) =>
-            unattendedMatch == null || unattendedMatch != GameModeBase.activeGameMode ||
-            ActorManager.instance == null || __instance != ActorManager.instance.player;
+        private static bool AllowClientSeatEntry(Actor __instance, Seat __0) =>
+            __instance != ActorManager.instance?.player || clientPlayerLink?.AllowLocalSeatEntry(__0) != false;
 
         private static bool ConfirmClientDeployment() => clientPlayerLink?.ConfirmDeployment() != false;
         private static bool AllowLocalMatchScoring() => clientPlayerLink == null;
+
+        private void InstallDominationHooks()
+        {
+            Patch("DominationMode", "UpdateDomination", nameof(AllowLocalMatchScoring), Type.EmptyTypes);
+            Patch("DominationMode", "EndDominationRound", nameof(AllowLocalMatchScoring), new[] { typeof(int) });
+            Patch("DominationMode", "StartDominationRoundDelayed", nameof(AllowLocalMatchScoring), Type.EmptyTypes);
+        }
+
         private static bool AllowLocalVictory() =>
             clientPlayerLink == null || !MatchScoreLink.Supported || MatchScoreLink.ApplyingVictory;
 
@@ -378,7 +387,7 @@ namespace Ravenfield.BotDiagnostics
 
         private static void KeepNearbyBotAnimation(Actor __instance)
         {
-            if (__instance.aiControlled && !__instance.dead && __instance.animator != null &&
+            if (!__instance.dead && __instance.animator != null &&
                 __instance.animator.cullingMode != AnimatorCullingMode.AlwaysAnimate &&
                 hostPlayerLink?.NeedsRemoteAnimation(__instance) == true)
                 __instance.animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
@@ -402,18 +411,6 @@ namespace Ravenfield.BotDiagnostics
             }
         }
         internal static bool IsLinkedSquadMember(Actor actor) => hostPlayerLink?.IsLinkedSquadMember(actor) == true;
-
-        private static void AddRemoteSquadPanelMembers(Squad __0, out int __state)
-        {
-            __state = __0.aiMembers.Count;
-            damageReceiver?.Scoreboard.AddSquadPanelMembers(__0);
-        }
-
-        private static void RemoveRemoteSquadPanelMembers(Squad __0, int __state)
-        {
-            if (__0 != null && __0.aiMembers.Count > __state)
-                __0.aiMembers.RemoveRange(__state, __0.aiMembers.Count - __state);
-        }
 
         private static bool AllowAutomaticRespawn(Actor __instance, ref bool __result)
         {
@@ -459,6 +456,13 @@ namespace Ravenfield.BotDiagnostics
 
         private static void ObserveHostDeath(Actor __instance, DamageInfo __0) =>
             hostPlayerLink?.RecordHostDamage(__instance, __0);
+
+        private static void ResolveExposedPassengerHit(Projectile __instance, Ray __0, ref RaycastHit __1)
+        {
+            Actor player = ActorManager.instance?.player;
+            if (player != null && __instance.killCredit == player)
+                damageReceiver?.ResolveExposedPassengerHit(__0, ref __1);
+        }
 
         internal static bool SendRemoteBotDamage(int actorIndex, float deathTimestamp, DamageInfo damage) =>
             clientPlayerLink?.SendBotDamage(actorIndex, deathTimestamp, damage) == true;
@@ -595,8 +599,38 @@ namespace Ravenfield.BotDiagnostics
         private static void ForwardSquadRegroup() =>
             clientPlayerLink?.SendSquadCommand(PlayerPositionLink.SquadCommand.Regroup, Vector3.zero, Vector3.zero);
 
-        private static void ForwardSquadMove(Vector3 __0) =>
+        private static bool ForwardSquadMove(Squad __instance, Vector3 __0)
+        {
+            if (damageReceiver?.Scoreboard.IsMirroredSquad(__instance) != true)
+                return true;
             clientPlayerLink?.SendSquadCommand(PlayerPositionLink.SquadCommand.Move, __0, Vector3.zero);
+            return false;
+        }
+
+        private static bool AllowLocalSquadUpdate(Squad __instance) =>
+            damageReceiver?.Scoreboard.IsMirroredSquad(__instance) != true;
+
+        private static bool ForwardSquadEnterVehicle(FpsActorController __instance, Vehicle __0) =>
+            ForwardSquadVehicle(__instance, __0, PlayerPositionLink.SquadCommand.EnterVehicle);
+
+        private static bool ForwardSquadExitVehicle(FpsActorController __instance, Vehicle __0) =>
+            ForwardSquadVehicle(__instance, __0, PlayerPositionLink.SquadCommand.ExitVehicle);
+
+        private static bool ForwardSquadVehicle(FpsActorController player, Vehicle vehicle, PlayerPositionLink.SquadCommand command)
+        {
+            if (damageReceiver?.Scoreboard.IsMirroredSquad(player.GetSquad()) != true)
+                return true;
+            clientPlayerLink?.SendSquadVehicleOrder(command, vehicle);
+            return false;
+        }
+
+        private static bool UseSquadIdentityPosition(Actor __instance, ref Vector3 __result)
+        {
+            if (damageReceiver?.Scoreboard.IsSquadIdentity(__instance) != true)
+                return true;
+            __result = __instance.Position() + Vector3.up;
+            return false;
+        }
 
         private static void RecordLocalHealing(Actor __instance, bool __result, float __state)
         {

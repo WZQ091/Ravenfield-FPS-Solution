@@ -10,6 +10,7 @@ internal static class RealBotSnapshot
     public const uint TacticalMagic = 0x354D4652; // RFM5
     public const uint VehicleSeatMagic = 0x364D4652; // RFM6
     public const uint NativePoseMagic = 0x374D4652; // RFM7
+    public const uint LiveRagdollMagic = 0x384D4652; // RFM8
     public const int HeaderBytes = 10;
     public const int RecordBytes = 20;
     public const int AnimationRecordBytes = 33;
@@ -22,6 +23,7 @@ internal static class RealBotSnapshot
     public const int MaxPacketBytes = HeaderBytes + MaxBots * NativePoseRecordBytes;
     public const int RedTeam = 1 << 29;
     public const int Dead = 1 << 30;
+    public const int LiveRagdoll = unchecked((int)0x80000000);
     public const int Crouched = 1 << 27;
     public const int Aiming = 1 << 28;
     public const int Moving = 1 << 24;
@@ -36,7 +38,7 @@ internal static class RealBotSnapshot
     public const int ActorIdMask = Falling - 1;
 
     public static int GetRecordBytes(uint magic) =>
-        magic == NativePoseMagic ? NativePoseRecordBytes : magic == VehicleSeatMagic ? VehicleSeatRecordBytes :
+        (magic == NativePoseMagic || magic == LiveRagdollMagic) ? NativePoseRecordBytes : magic == VehicleSeatMagic ? VehicleSeatRecordBytes :
         magic == DamageMagic || magic == TacticalMagic ? DamageRecordBytes : magic == SeatMagic ? SeatRecordBytes :
         magic == AnimationMagic ? AnimationRecordBytes : magic == Magic ? RecordBytes : 0;
 
@@ -46,7 +48,8 @@ internal static class RealBotSnapshot
         count = 0;
         if (packet.Length < HeaderBytes)
             return false;
-        int recordBytes = GetRecordBytes(BitConverter.ToUInt32(packet, 0));
+        uint magic = BitConverter.ToUInt32(packet, 0);
+        int recordBytes = GetRecordBytes(magic);
         if (recordBytes == 0)
             return false;
 
@@ -60,7 +63,7 @@ internal static class RealBotSnapshot
         {
             int offset = HeaderBytes + i * recordBytes;
             int id = BitConverter.ToInt32(packet, offset);
-            if (id < 0 || !ids.Add(id & ActorIdMask))
+            if ((id < 0 && (magic != LiveRagdollMagic || (id & Dead) != 0)) || !ids.Add(id & ActorIdMask))
                 return false;
             for (int field = 4; field < RecordBytes; field += 4)
                 if (!(Math.Abs(BitConverter.ToSingle(packet, offset + field)) <= 1000000f))

@@ -23,6 +23,11 @@ namespace Ravenfield.BotDiagnostics
         private readonly Dictionary<int, uint> lastVehicleSequence = new Dictionary<int, uint>();
         private readonly HashSet<int> nativeWreckIds = new HashSet<int>();
         public bool HasNativeWreck(int id) => nativeWreckIds.Contains(id);
+        internal bool HasDestroyedVehicle(int id) => destroyedIds.Contains(id);
+        internal Vector3 ExplosionPosition(int id, Vector3 networkPosition) =>
+            active.TryGetValue(id, out Visual visual) && visual.Transform != null
+                ? (visual.DrivenLocally && visual.LocalVehicle != null ? visual.LocalVehicle.transform : visual.Transform).position
+                : networkPosition;
         private float lastSnapshot = float.NegativeInfinity;
         public bool HasSnapshot => Time.realtimeSinceStartup - lastSnapshot < 2f;
 
@@ -76,10 +81,17 @@ namespace Ravenfield.BotDiagnostics
         {
             if (!active.TryGetValue(id, out Visual visual) || visual.WreckUntil > 0f)
                 return null;
+            if (visual.DrivenLocally)
+                return visual.LocalVehicle;
+
+            if (visual.Source != null)
+                MatchLocalVehicle(visual, ModelKey(visual.Source));
             Vehicle local = visual.LocalVehicle;
-            if (local == null && !visual.FixedTurret && visual.Source != null && !visual.Source.gameObject.scene.IsValid())
+            if ((local == null || local.dead) && visual.Source != null && !visual.Source.dead &&
+                (visual.FixedTurret || !visual.Source.gameObject.scene.IsValid()))
             {
-                local = Object.Instantiate(visual.Source.gameObject, position, rotation).GetComponent<Vehicle>();
+                local = Object.Instantiate(visual.Source, position, rotation);
+                local.spawner = null;
                 visual.LocalVehicle = local;
                 visual.OwnsLocalInstance = true;
             }
@@ -109,6 +121,8 @@ namespace Ravenfield.BotDiagnostics
             visual.DrivenLocally = false;
             if (visual.NativeWreck)
                 return;
+            if (visual.LocalVehicle != null && visual.Transform != null)
+                visual.Transform.SetPositionAndRotation(visual.LocalVehicle.transform.position, visual.LocalVehicle.transform.rotation);
             if (visual.LocalVehicle != null)
             {
                 if (visual.OwnsLocalInstance)
@@ -266,11 +280,11 @@ namespace Ravenfield.BotDiagnostics
                             Remove(oldWreck);
                     }
                 }
-                if (!visual.MatchedLocal && ((state & 2) != 0 || fixedTurret) && now >= visual.NextMatchAt)
+                if ((!visual.DrivenLocally || visual.OwnsLocalInstance) && visual.HasSpawn &&
+                    visual.WreckUntil <= 0f && now >= visual.NextMatchAt)
                 {
                     visual.NextMatchAt = now + 0.5f;
-                    visual.LocalVehicle = SuppressLocalVehicle(key, fixedTurret ? position : spawnPosition, fixedTurret);
-                    visual.MatchedLocal = visual.LocalVehicle != null;
+                    MatchLocalVehicle(visual, key);
                 }
                 if (fixedTurret && !visual.DrivenLocally && visual.WreckUntil <= 0f &&
                     visual.LocalVehicle != null && visual.LocalVehicle.gameObject.activeSelf && visual.LocalVehicle.IsEmpty())
@@ -294,6 +308,12 @@ namespace Ravenfield.BotDiagnostics
                 }
                 if (dead)
                 {
+                    // The server death sample can already contain the physics impulse or a
+                    // ground-level wreck pose. Start native destruction at the displayed pose.
+                    Transform displayed = visual.DrivenLocally && visual.LocalVehicle != null
+                        ? visual.LocalVehicle.transform : visual.Transform;
+                    Vector3 wreckPosition = displayed.position;
+                    Quaternion wreckRotation = displayed.rotation;
                     if (visual.LockTarget != null)
                         visual.LockTarget.dead = true;
                     if (visual.Fire != null)
@@ -306,8 +326,7 @@ namespace Ravenfield.BotDiagnostics
                         velocity = Vector3.zero;
                     if (!(angularVelocity.sqrMagnitude <= 160000f))
                         angularVelocity = Vector3.zero;
-                    Vehicle wreck = visual.DrivenLocally && visual.LocalVehicle != null &&
-                        (visual.OwnsLocalInstance || visual.LocalVehicle.dead) ? visual.LocalVehicle : null;
+                    Vehicle wreck = visual.DrivenLocally ? visual.LocalVehicle : null;
                     if (visual.DrivenLocally && wreck == null)
                     {
                         Actor player = ActorManager.instance?.player;
@@ -315,11 +334,14 @@ namespace Ravenfield.BotDiagnostics
                             player.LeaveSeat(false);
                         ReleaseNativeVehicle(id);
                     }
-                    bool createdWreck = wreck == null && !visual.FixedTurret && visual.Source != null &&
-                        !visual.Source.gameObject.scene.IsValid();
+                    Vehicle wreckSource = visual.Source;
+                    if (visual.FixedTurret && visual.LocalVehicle != null && !visual.LocalVehicle.dead)
+                        wreckSource = visual.LocalVehicle;
+                    bool createdWreck = wreck == null && wreckSource != null && !wreckSource.dead &&
+                        (visual.FixedTurret || !wreckSource.gameObject.scene.IsValid());
                     if (createdWreck)
                     {
-                        wreck = Object.Instantiate(visual.Source, position, rotation);
+                        wreck = Object.Instantiate(wreckSource, wreckPosition, wreckRotation);
                         wreck.spawner = null;
                         wreck.gameObject.SetActive(true);
                     }
@@ -341,7 +363,8 @@ namespace Ravenfield.BotDiagnostics
                     }
                     else
                     {
-                        visual.Transform.SetPositionAndRotation(position, rotation);
+                        visual.Position = wreckPosition;
+                        visual.Rotation = wreckRotation;
                         DarkenWreck(visual.Transform);
                     }
                 }
@@ -372,6 +395,17 @@ namespace Ravenfield.BotDiagnostics
         internal Vehicle FeedbackVehicle(int id) =>
             active.TryGetValue(id, out Visual visual) ? visual.LocalVehicle ?? visual.Source : null;
 
+        internal int SquadVehicleId(Vehicle vehicle)
+        {
+            if (vehicle == null)
+                return 0;
+            foreach (var entry in active)
+                if (entry.Value.WreckUntil <= 0f &&
+                    (entry.Value.LocalVehicle == vehicle || entry.Value.LockTarget == vehicle))
+                    return entry.Key;
+            return FindNearbyVehicle(vehicle.transform.position, ActorManager.instance?.player?.team ?? -1);
+        }
+
         internal void SetTurretPose(int id, uint key, Vector3 bearing, Vector3 pitch)
         {
             if (active.TryGetValue(id, out Visual visual) && visual.Turrets.TryGetValue(key, out TurretVisual turret))
@@ -381,15 +415,34 @@ namespace Ravenfield.BotDiagnostics
             }
         }
 
-        internal ParticleSystem FindMountedFlash(int id, int seat, int slot, int muzzle)
+        internal MountedWeapon FindMountedWeapon(int id, int seat, int slot)
         {
-            if (!active.TryGetValue(id, out Visual visual) || visual.Source == null ||
-                seat < 0 || visual.Source.seats == null || seat >= visual.Source.seats.Count)
+            if (!active.TryGetValue(id, out Visual visual))
                 return null;
-            var weapons = visual.Source.seats[seat]?.weapons;
+            return FindMountedWeapon(visual.Source, seat, slot);
+        }
+
+        internal MountedWeapon FindMountedAudioWeapon(int id, int seat, int slot)
+        {
+            if (!active.TryGetValue(id, out Visual visual))
+                return null;
+            return (visual.FixedTurret ? FindMountedWeapon(visual.LocalVehicle, seat, slot) : null)
+                ?? FindMountedWeapon(visual.Source, seat, slot);
+        }
+
+        private static MountedWeapon FindMountedWeapon(Vehicle vehicle, int seat, int slot)
+        {
+            if (vehicle == null || seat < 0 || vehicle.seats == null || seat >= vehicle.seats.Count)
+                return null;
+            var weapons = vehicle.seats[seat]?.weapons;
             if (weapons == null || slot < 0 || slot >= weapons.Length)
                 return null;
-            var muzzles = weapons[slot]?.configuration?.muzzles;
+            return weapons[slot];
+        }
+
+        internal ParticleSystem FindMountedFlash(int id, int seat, int slot, int muzzle)
+        {
+            var muzzles = FindMountedWeapon(id, seat, slot)?.configuration?.muzzles;
             if (muzzles == null || muzzle < 0 || muzzle >= muzzles.Length || muzzles[muzzle] == null)
                 return null;
             var source = muzzles[muzzle];
@@ -436,23 +489,55 @@ namespace Ravenfield.BotDiagnostics
                 visual.Fire.Play();
         }
 
-        private Vehicle SuppressLocalVehicle(uint key, Vector3 spawnPosition, bool fixedTurret)
+        private void MatchLocalVehicle(Visual visual, uint key)
+        {
+            if (!visual.HasSpawn || (visual.DrivenLocally && !visual.OwnsLocalInstance))
+                return;
+            Vehicle matched = visual.MatchedVehicle;
+            if (matched == null || matched.dead)
+                visual.MatchedVehicle = matched = FindLocalVehicle(visual, key);
+            if (matched == null)
+                return;
+            if (matched.gameObject.activeSelf && matched.IsEmpty())
+            {
+                suppressed.Add(matched);
+                matched.gameObject.SetActive(false);
+            }
+            if (!visual.DrivenLocally && !visual.OwnsLocalInstance)
+                visual.LocalVehicle = matched;
+        }
+
+        internal bool IsManagedLocalVehicle(Vehicle vehicle)
+        {
+            if (vehicle == null)
+                return false;
+            foreach (Visual visual in active.Values)
+                if (visual.WreckUntil <= 0f && (visual.LocalVehicle == vehicle || visual.MatchedVehicle == vehicle))
+                    return true;
+            return false;
+        }
+
+        private Vehicle FindLocalVehicle(Visual visual, uint key)
         {
             var localVehicles = ActorManager.instance?.vehicles;
             if (localVehicles == null)
                 return null;
             foreach (Vehicle vehicle in localVehicles)
             {
-                if (vehicle == null || vehicle.dead || vehicle.isTurret != fixedTurret ||
-                    (!fixedTurret && vehicle.spawner == null) || ModelKey(vehicle) != key ||
-                    ((fixedTurret ? vehicle.transform.position : vehicle.spawner.transform.position) - spawnPosition).sqrMagnitude > 1f)
+                if (vehicle == null || vehicle.dead || vehicle.isTurret != visual.FixedTurret ||
+                    (!visual.FixedTurret && vehicle.spawner == null) || ModelKey(vehicle) != key ||
+                    ((visual.FixedTurret ? vehicle.transform.position : vehicle.spawner.transform.position) - visual.SpawnPosition).sqrMagnitude > 1f)
                     continue;
-                if (suppressed.Contains(vehicle))
-                    return vehicle;
-                if (!vehicle.gameObject.activeSelf || !vehicle.IsEmpty())
+                bool alreadyAssigned = false;
+                foreach (Visual other in active.Values)
+                    if ((other != visual || other.OwnsLocalInstance) &&
+                        (other.LocalVehicle == vehicle || other.MatchedVehicle == vehicle))
+                    {
+                        alreadyAssigned = true;
+                        break;
+                    }
+                if (alreadyAssigned || !vehicle.IsEmpty() || (!vehicle.gameObject.activeSelf && !suppressed.Contains(vehicle)))
                     continue;
-                suppressed.Add(vehicle);
-                vehicle.gameObject.SetActive(false);
                 return vehicle;
             }
             return null;
@@ -573,8 +658,11 @@ namespace Ravenfield.BotDiagnostics
         private static bool CopyMeshes(Vehicle vehicle, Visual visual)
         {
             Transform source = vehicle.transform;
-            visual.EngineSound = CopyEngineSound(vehicle.engine?.audio ?? vehicle.GetComponent<AudioSource>(), source, visual.Transform);
-            visual.ThrottleSound = CopyEngineSound(vehicle.engine?.throttleAudioSource, source, visual.Transform);
+            if (!vehicle.isTurret && !visual.FixedTurret)
+            {
+                visual.EngineSound = CopyEngineSound(vehicle.engine?.audio ?? vehicle.GetComponent<AudioSource>(), source, visual.Transform);
+                visual.ThrottleSound = CopyEngineSound(vehicle.engine?.throttleAudioSource, source, visual.Transform);
+            }
             bool copied = false;
             var rotors = new Dictionary<Rotor, RotorVisual>();
             var renderers = new Dictionary<Renderer, Renderer>();
@@ -877,7 +965,7 @@ namespace Ravenfield.BotDiagnostics
             public float LastSeen;
             public float WreckUntil;
             public float NextMatchAt;
-            public bool MatchedLocal;
+            public Vehicle MatchedVehicle;
             public float EnginePower;
             public AudioSource EngineSound, ThrottleSound;
             public int Team = int.MinValue;

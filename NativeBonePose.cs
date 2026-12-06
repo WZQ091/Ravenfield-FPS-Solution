@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
+using HarmonyLib;
 using UnityEngine;
 
 namespace Ravenfield.BotDiagnostics
@@ -15,6 +17,8 @@ namespace Ravenfield.BotDiagnostics
             HumanBodyBones.LeftLowerLeg, HumanBodyBones.RightLowerLeg, HumanBodyBones.LeftFoot, HumanBodyBones.RightFoot
         };
         private readonly Transform[] joints = new Transform[Bones.Length];
+        private static readonly AccessTools.FieldRef<ActiveRaggy, Dictionary<Transform, Transform>> PhysicsBones =
+            AccessTools.FieldRefAccess<ActiveRaggy, Dictionary<Transform, Transform>>("a2rTransforms");
         private readonly Sample[] samples = new Sample[16];
         private int cursor;
         private int count;
@@ -36,14 +40,31 @@ namespace Ravenfield.BotDiagnostics
                 writer.Write(joint == null ? 0u : Pack(joint.localRotation));
         }
 
-        public void Push(byte[] packet, int offset, float time)
+        internal bool TryWriteRagdoll(BinaryWriter writer, ActiveRaggy ragdoll, Vector3 origin, Quaternion rotation)
         {
-            samples[cursor] = new Sample { Packet = packet, Offset = offset, Time = time };
+            Dictionary<Transform, Transform> physicsBones = PhysicsBones(ragdoll);
+            if (physicsBones == null || joints[0] == null ||
+                !physicsBones.TryGetValue(joints[0], out Transform hips) || hips == null)
+                return false;
+            Quaternion inverse = Quaternion.Inverse(rotation);
+            Vector3 offset = inverse * (hips.position - origin);
+            writer.Write(QuantizeDistance(offset.x));
+            writer.Write(QuantizeDistance(offset.y));
+            writer.Write(QuantizeDistance(offset.z));
+            foreach (Transform joint in joints)
+                writer.Write(joint != null && physicsBones.TryGetValue(joint, out Transform bone) && bone != null
+                    ? Pack(inverse * bone.rotation) : 0u);
+            return true;
+        }
+
+        public void Push(byte[] packet, int offset, float time, bool ragdoll)
+        {
+            samples[cursor] = new Sample { Packet = packet, Offset = offset, Time = time, Ragdoll = ragdoll };
             cursor = (cursor + 1) % samples.Length;
             count = Mathf.Min(count + 1, samples.Length);
         }
 
-        public void Apply(float time)
+        public void Apply(float time, Transform root)
         {
             if (count == 0)
                 return;
@@ -55,9 +76,23 @@ namespace Ravenfield.BotDiagnostics
                 after = samples[(cursor + samples.Length - count + i) % samples.Length];
             }
             float blend = after.Time > before.Time ? Mathf.InverseLerp(before.Time, after.Time, time) : 0f;
+            if (before.Ragdoll != after.Ragdoll)
+            {
+                if (blend >= 1f)
+                    before = after;
+                else
+                    after = before;
+                blend = 0f;
+            }
             if (joints[0] != null && BitConverter.ToUInt32(before.Packet, before.Offset + 6) != 0 &&
                 BitConverter.ToUInt32(after.Packet, after.Offset + 6) != 0)
-                joints[0].localPosition = Vector3.Lerp(ReadHips(before), ReadHips(after), blend);
+            {
+                Vector3 hips = Vector3.Lerp(ReadHips(before), ReadHips(after), blend);
+                if (before.Ragdoll)
+                    joints[0].position = root.TransformPoint(hips);
+                else
+                    joints[0].localPosition = hips;
+            }
             for (int i = 0; i < joints.Length; i++)
             {
                 Transform joint = joints[i];
@@ -66,7 +101,13 @@ namespace Ravenfield.BotDiagnostics
                 uint left = BitConverter.ToUInt32(before.Packet, before.Offset + 6 + 4 * i);
                 uint right = BitConverter.ToUInt32(after.Packet, after.Offset + 6 + 4 * i);
                 if (left != 0 && right != 0)
-                    joint.localRotation = Quaternion.Slerp(Unpack(left), Unpack(right), blend);
+                {
+                    Quaternion rotation = Quaternion.Slerp(Unpack(left), Unpack(right), blend);
+                    if (before.Ragdoll)
+                        joint.rotation = root.rotation * rotation;
+                    else
+                        joint.localRotation = rotation;
+                }
             }
         }
 
@@ -118,6 +159,7 @@ namespace Ravenfield.BotDiagnostics
             public byte[] Packet;
             public int Offset;
             public float Time;
+            public bool Ragdoll;
         }
     }
 }

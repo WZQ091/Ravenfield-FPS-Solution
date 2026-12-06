@@ -15,6 +15,9 @@ namespace Ravenfield.BotDiagnostics
             AccessTools.FieldRefAccess<ScoreboardUi, Dictionary<int, List<ScoreboardActorEntry>>>("entriesOfTeam");
         private readonly Dictionary<int, Actor> actors = new Dictionary<int, Actor>();
         private readonly List<AiActorController> squadMembers = new List<AiActorController>();
+        private static readonly AccessTools.FieldRef<Actor, Vector3> CachedPosition =
+            AccessTools.FieldRefAccess<Actor, Vector3>("cachedPosition");
+        private Squad clientSquad;
         private readonly byte[] buffer = new byte[1200];
         private readonly BinaryWriter writer;
         private ActorManager hostManager;
@@ -49,7 +52,7 @@ namespace Ravenfield.BotDiagnostics
                 if (actor == null || actor.team < 0 || actor.team > 1)
                     continue;
                 bool linkedPlayer = BotDiagnosticsPlugin.IsLinkedRemoteActor(actor);
-                if (!linkedPlayer && !actor.aiControlled)
+                if (!linkedPlayer && !actor.aiControlled && actor != manager.player)
                     continue;
                 if (linkedPlayer && actor.scoreboardEntry == null)
                     ScoreboardUi.AddEntryForActor(actor);
@@ -101,10 +104,11 @@ namespace Ravenfield.BotDiagnostics
                         if (id >= 0 && actor != null && actor.controller is AiActorController controller)
                         {
                             actor.health = health;
-                            if (inSquad && !squadMembers.Contains(controller))
+                            actor.dead = health <= 0f;
+                            if (inSquad && !actor.dead && !squadMembers.Contains(controller))
                                 squadMembers.Add(controller);
-                            else if (!inSquad)
-                                squadMembers.Remove(controller);
+                            else if (!inSquad || actor.dead)
+                                RemoveSquadMember(id);
                         }
                         ScoreboardActorEntry entry = actor == null ? null : actor.scoreboardEntry;
                         if (entry == null || (entry.kills == kills && entry.deaths == deaths &&
@@ -149,11 +153,53 @@ namespace Ravenfield.BotDiagnostics
             return actor;
         }
 
-        internal void AddSquadPanelMembers(Squad squad)
+        internal void RefreshSquad()
         {
+            Squad squad = ActorManager.instance?.player?.controller?.GetSquad();
+            if (!ReferenceEquals(clientSquad, squad))
+            {
+                foreach (AiActorController member in squadMembers)
+                    DetachSquadMember(member);
+                clientSquad = squad;
+            }
+            if (clientSquad == null)
+                return;
             foreach (AiActorController member in squadMembers)
-                if (member != null && !squad.aiMembers.Contains(member))
-                    squad.aiMembers.Add(member);
+                if (member != null && !member.actor.dead && !clientSquad.members.Contains(member))
+                    clientSquad.AddMember(member);
+        }
+
+        internal bool IsMirroredSquad(Squad squad) =>
+            squad != null && ReferenceEquals(squad, clientSquad) && squadMembers.Count != 0;
+
+        internal bool IsSquadIdentity(Actor actor) =>
+            actor != null && actor.controller is AiActorController member && squadMembers.Contains(member);
+
+        internal void UpdateSquadPose(int id, Vector3 position, Quaternion rotation)
+        {
+            if (actors.TryGetValue(id, out Actor actor) && actor != null &&
+                actor.controller is AiActorController member && member.squad != null)
+            {
+                CachedPosition(actor) = position;
+                actor.transform.SetPositionAndRotation(position, rotation);
+            }
+        }
+
+        internal void RemoveSquadMember(int id)
+        {
+            if (actors.TryGetValue(id, out Actor actor) && actor != null &&
+                actor.controller is AiActorController member && squadMembers.Remove(member))
+                DetachSquadMember(member);
+        }
+
+        private void DetachSquadMember(AiActorController member)
+        {
+            if (member == null || clientSquad == null)
+                return;
+            if (clientSquad.members.Contains(member))
+                clientSquad.DropMember(member);
+            if (member.squad == clientSquad)
+                member.squad = null;
         }
 
         internal Actor GetKillerIdentity(int team, string name)
@@ -176,6 +222,9 @@ namespace Ravenfield.BotDiagnostics
 
         public void Clear()
         {
+            foreach (AiActorController member in squadMembers)
+                DetachSquadMember(member);
+            clientSquad = null;
             foreach (Actor actor in actors.Values)
             {
                 if (actor == null || actor.scoreboardEntry == null)

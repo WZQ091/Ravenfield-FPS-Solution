@@ -178,23 +178,23 @@ namespace Ravenfield.BotDiagnostics
             animator.SetInteger(Actor.ANIM_PAR_POSE_TYPE, pose);
         }
 
-        public void ReceiveNativePose(byte[] packet, int offset, float time)
+        public void ReceiveNativePose(byte[] packet, int offset, float time, bool ragdoll)
         {
             if (streamedPose == null)
             {
                 streamedPose = new NativeBonePose(animator);
                 animator.enabled = false;
             }
-            streamedPose.Push(packet, offset, time);
+            streamedPose.Push(packet, offset, time, ragdoll);
         }
 
-        public void Animate(float renderTime, int state, Vector2? hostMovement, float aimLayer, int seatPose)
+        public void Animate(float renderTime, int state, Vector2? hostMovement, float aimLayer, int seatPose, Transform root)
         {
             bool parachuting = (state & RealBotSnapshot.Parachuting) != 0;
             UpdateParachute(parachuting);
             if (streamedPose != null)
             {
-                streamedPose.Apply(renderTime);
+                streamedPose.Apply(renderTime, root);
                 return;
             }
 

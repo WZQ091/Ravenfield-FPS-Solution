@@ -47,7 +47,8 @@ namespace Ravenfield.BotDiagnostics
         }
 
         private static bool IsBot(Actor actor) =>
-            actor != null && actor.aiControlled && !BotDiagnosticsPlugin.IsLinkedRemoteActor(actor);
+            actor != null && (actor.aiControlled || actor == ActorManager.instance?.player) &&
+            !BotDiagnosticsPlugin.IsLinkedRemoteActor(actor);
 
         private static bool FromBot(Projectile projectile) =>
             projectile != null && (projectile.killCredit != null ? IsBot(projectile.killCredit) :
@@ -197,9 +198,9 @@ namespace Ravenfield.BotDiagnostics
             if (audio == null)
                 return;
             int index = selectedClip ? CombatAssets.LastFireClip(weapon) : -1;
-            AudioClip clip = selectedClip && weapon.fireClips != null && index >= 0 && index < weapon.fireClips.Length
-                ? weapon.fireClips[index] : audio.clip;
-            AddAudio(CombatEvent.WeaponClip, weapon, audio, clip);
+            if (selectedClip && (weapon.fireClips == null || index < 0 || index >= weapon.fireClips.Length))
+                return;
+            AddAudio(CombatEvent.WeaponClip, weapon, audio, selectedClip ? weapon.fireClips[index] : audio.clip, selectedClip);
         }
 
         public void FireLoop(Weapon weapon)
@@ -210,7 +211,7 @@ namespace Ravenfield.BotDiagnostics
             if (audio == null || audio.clip == null)
                 return;
             loops[weapon] = audio;
-            AddAudio(CombatEvent.WeaponLoop, weapon, audio, audio.clip);
+            AddAudio(CombatEvent.WeaponLoop, weapon, audio, audio.clip, started: true);
         }
 
         public void StopFireLoop(Weapon weapon)
@@ -219,7 +220,8 @@ namespace Ravenfield.BotDiagnostics
                 Add(new CombatFrame { Kind = CombatEvent.StopLoop, Id = weapon.GetInstanceID() });
         }
 
-        private void AddAudio(CombatEvent kind, Weapon weapon, AudioSource audio, AudioClip clip)
+        private void AddAudio(CombatEvent kind, Weapon weapon, AudioSource audio, AudioClip clip,
+            bool oneShot = false, bool started = false)
         {
             if (clip == null)
                 return;
@@ -232,7 +234,16 @@ namespace Ravenfield.BotDiagnostics
             if (weapon is MountedWeapon mounted && mounted.seat?.vehicle is Vehicle vehicle)
             {
                 uint id = unchecked((uint)vehicle.GetInstanceID());
-                mountedSource = new Vector3(1f, (id >> 16) / 65536f, (id & 65535u) / 65536f);
+                int seat = vehicle.seats.IndexOf(mounted.seat);
+                int slot = mounted.seat.weapons == null ? -1 : Array.IndexOf(mounted.seat.weapons, mounted);
+                // X=1 is the legacy mounted source. New frames identify the exact seat and weapon.
+                int source = seat >= 0 && seat < 60 && slot >= 0 && slot < 256
+                    ? 2 + (seat * 256 + slot) * 2 + (oneShot ? 1 : 0) : 1;
+                // A fractional flag preserves the seat/slot encoding for existing receivers.
+                float flags = 0.0625f + (started ? 0.125f : 0f) + (vehicle.isTurret ? 0.25f : 0f) +
+                    (audio.loop ? 0.5f : 0f);
+                mountedSource = new Vector3(source + flags,
+                    (id >> 16) / 65536f, (id & 65535u) / 65536f);
             }
             Add(new CombatFrame { Kind = kind, Id = weapon.GetInstanceID(), Asset = key,
                 Position = audio.transform.position, A = audio.volume, B = audio.pitch, Vector = mountedSource });
@@ -281,7 +292,7 @@ namespace Ravenfield.BotDiagnostics
                     AudioSource audio = entry.Value;
                     if (weapon == null || audio == null || !audio.isPlaying || audio.volume <= 0.01f ||
                         !IsBotWeapon(weapon) || !CombatAssets.FireLoopPlaying(weapon) ||
-                        (!(weapon is MountedWeapon) && Time.time - CombatAssets.LastFiredTimestamp(weapon) >
+                        (Time.time - CombatAssets.LastFiredTimestamp(weapon) >
                             Mathf.Clamp((weapon.configuration?.cooldown ?? 0.15f) * 3f, 0.35f, 1.5f)))
                     {
                         if (weapon != null)

@@ -90,8 +90,9 @@ namespace Ravenfield.BotDiagnostics
             ReadContent();
 
             var gameMode = GameManager.GetBuiltInGameModeByName(mode);
-            if (gameMode == null || (gameMode != GameModeInfo.officialPointMatch && gameMode != GameModeInfo.officialBattle))
-                throw new InvalidOperationException("Unattended launch currently supports Point Match and Battle.");
+            if (gameMode == null || (gameMode != GameModeInfo.officialPointMatch && gameMode != GameModeInfo.officialBattle &&
+                gameMode != GameModeInfo.officialDomination))
+                throw new InvalidOperationException("Supported modes: Battle, Point Match and Domination.");
             var parameters = GameModeParameters.CreateForGameMode(gameMode);
             parameters.playerTeam = team;
             parameters.nightMode = night;

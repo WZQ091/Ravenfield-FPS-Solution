@@ -126,6 +126,10 @@ namespace Ravenfield.BotDiagnostics
         private uint nextHitSequence;
         private uint lastHitSequence;
         private bool receivedHit;
+        private readonly HashSet<uint> recentHitResults = new HashSet<uint>();
+        private readonly Queue<(byte[] Packet, float SendAt)> repeatKills = new Queue<(byte[], float)>();
+        private static readonly System.Reflection.FieldInfo DamageWeaponEntry =
+            AccessTools.Field(typeof(DamageInfo), "<sourceWeaponEntry>k__BackingField");
         private float lastHostShotAt = float.NegativeInfinity;
         private Weapon weaponWithShotOrigin;
         private Vector3 hostShotOrigin;
@@ -155,6 +159,7 @@ namespace Ravenfield.BotDiagnostics
         }
 
         internal bool OwnsRemoteActor(Actor actor) => remoteHostActor != null && ReferenceEquals(remoteHostActor, actor);
+        internal bool AllowLocalSeatEntry(Seat seat) => vehicles.AllowLocalSeatEntry(seat);
 
         internal bool NeedsRemoteAnimation(Actor actor) =>
             remoteHostActor != null && !remoteHostActor.dead && actor != remoteHostActor &&
@@ -195,6 +200,7 @@ namespace Ravenfield.BotDiagnostics
                 clientOwnsDamage = false;
                 pendingDamage.Clear();
                 receivedDamage.Clear();
+                repeatKills.Clear();
                 receivedDamageOrder.Clear();
                 clientActor = null;
                 clientLife = 0;
@@ -258,6 +264,7 @@ namespace Ravenfield.BotDiagnostics
                 clientHealing = 0f;
                 clientDamageFeedback = 0;
                 receivedHit = false;
+                recentHitResults.Clear();
                 reportedWrongWeapon = false;
                 hasHostAmmo = false;
                 reloadSequence = null;
@@ -291,8 +298,6 @@ namespace Ravenfield.BotDiagnostics
                     udp.Send(outgoing, EquippedPoseBytes, peer);
                 }
             }
-            RetryDamage(now);
-
             byte[] newest = null;
             for (int budget = 32; budget > 0 && udp.Available > 0; budget--)
             {
@@ -307,6 +312,11 @@ namespace Ravenfield.BotDiagnostics
                 if (kind == DamageAckMagic && packet.Length == DamageAckBytes)
                 {
                     pendingDamage.Remove(BitConverter.ToUInt32(packet, 4));
+                    continue;
+                }
+                if (kind == DamageReplyMagic)
+                {
+                    ReadDamageReplies(packet, now);
                     continue;
                 }
                 if (kind == AmmoMagic && packet.Length == AmmoBytes)
@@ -344,6 +354,7 @@ namespace Ravenfield.BotDiagnostics
 
             if (newest != null)
                 ApplyHostHealth(clientActor, newest);
+            RetryDamage(now);
 
             if (infantry && !clientActor.dead)
             {
@@ -491,8 +502,8 @@ namespace Ravenfield.BotDiagnostics
                         TryRespawnHost(player, packet, remote);
                     continue;
                 }
-                if ((kind == DamageClaimMagic || kind == VehicleDamageClaimMagic ||
-                    kind == SquadCommandMagic) && packet.Length == DamageClaimBytes)
+                if ((IsDamageAction(kind) && packet.Length == DamageClaimBytes) ||
+                    (kind == DamageBatchMagic && IsClaimBatch(packet)))
                 {
                     pendingActions.Add((packet, remote));
                     continue;
@@ -574,6 +585,7 @@ namespace Ravenfield.BotDiagnostics
                     hostSelectedSpawn = null;
                     hostHasAction = false;
                     receivedDamage.Clear();
+                    repeatKills.Clear();
                     receivedDamageOrder.Clear();
                     hostAppliedHealing = 0f;
                     hostDamageFeedback = 0;
@@ -621,6 +633,13 @@ namespace Ravenfield.BotDiagnostics
 
             if (player == null)
                 return;
+            while (repeatKills.Count > 0 && repeatKills.Peek().SendAt <= now)
+            {
+                byte[] retry = repeatKills.Dequeue().Packet;
+                if (activeClientEndpoint != null)
+                    try { udp.Send(retry, retry.Length, activeClientEndpoint); }
+                    catch (SocketException ex) { log.LogDebug($"Kill result retry failed: {ex.SocketErrorCode}"); }
+            }
             vehicles.UpdateHost(player, activeClientEndpoint, hostLife, now);
             if (vehicles.HostDriving && !player.dead && activeClientEndpoint != null && now >= nextVehicleHealthAt)
             {
@@ -628,10 +647,13 @@ namespace Ravenfield.BotDiagnostics
                 SendHostHealth(player, activeClientEndpoint, false);
             }
             foreach (var action in pendingActions)
-                if (BitConverter.ToUInt32(action.Packet, 0) == DamageClaimMagic ||
-                    BitConverter.ToUInt32(action.Packet, 0) == VehicleDamageClaimMagic ||
-                    BitConverter.ToUInt32(action.Packet, 0) == SquadCommandMagic)
+            {
+                uint kind = BitConverter.ToUInt32(action.Packet, 0);
+                if (kind == DamageBatchMagic)
+                    ApplyClaimBatch(manager, player, action.Packet, action.Sender);
+                else if (IsDamageAction(kind))
                     ApplyDamageClaim(manager, player, action.Packet, action.Sender);
+            }
             if (hostDeathPending && !hostRespawnReady && now >= nextDeathNoticeAt)
             {
                 nextDeathNoticeAt = now + 0.25f;
@@ -684,7 +706,7 @@ namespace Ravenfield.BotDiagnostics
             if (!isClient || clientLife == 0 || player == null ||
                 (info.sourceActor != player && info.sourceWeapon?.user != player && info.sourceWeapon?.killCredit != player &&
                     (!(info.sourceWeapon is MountedWeapon mounted) || mounted.seat?.occupant != player)) ||
-                !(info.healthDamage > 0f && !float.IsInfinity(info.healthDamage)) || pendingDamage.Count >= 128)
+                !(info.healthDamage > 0f && !float.IsInfinity(info.healthDamage)) || pendingDamage.Count >= PendingDamageLimit)
                 return false;
 
             uint sequence = nextDamageSequence++;
@@ -711,19 +733,19 @@ namespace Ravenfield.BotDiagnostics
         private void RetryDamage(float now)
         {
             expiredDamage.Clear();
+            readyDamage.Clear();
             foreach (var entry in pendingDamage)
             {
                 PendingDamage damage = entry.Value;
                 if (now >= damage.ExpiresAt)
                     expiredDamage.Add(entry.Key);
                 else if (now >= damage.RetryAt)
-                {
-                    damage.RetryAt = now + 0.15f;
-                    udp.Send(damage.Packet, DamageClaimBytes, peer);
-                }
+                    readyDamage.Add(entry.Key);
             }
             foreach (uint sequence in expiredDamage)
                 pendingDamage.Remove(sequence);
+            readyDamage.Sort((left, right) => unchecked((int)(left - right)));
+            SendDamageBatches(now);
         }
 
         private void ApplyDamageClaim(ActorManager manager, Actor source, byte[] packet, IPEndPoint sender)
@@ -755,36 +777,48 @@ namespace Ravenfield.BotDiagnostics
                 {
                     if (BitConverter.ToUInt32(packet, 0) == VehicleDamageClaimMagic)
                         ApplyVehicleDamage(manager, source, packet, actorIndex, damage, type);
-                    else foreach (Actor target in manager.actors)
+                    else
                     {
-                        if (target == null || target.actorIndex != actorIndex || target == source ||
-                            !target.aiControlled || target.dead || target.deathTimestamp != deathTimestamp)
-                            continue;
-
-                        Weapon weapon = ActiveWeapon(source);
-                        if (weapon == null || RemoteWeaponVisual.Key(weapon.weaponEntry) != weaponKey)
-                            weapon = null;
-                        var hit = new DamageInfo((DamageInfo.DamageSourceType)type, source, weapon)
+                        Actor target = FindDamageActor(manager, actorIndex);
+                        if (target != null && target != source && (target.aiControlled || target == manager.player) &&
+                            !target.dead && target.deathTimestamp == deathTimestamp)
                         {
-                            healthDamage = damage,
-                            point = target.Position(),
-                            direction = new Vector3(BitConverter.ToSingle(packet, 32),
-                                BitConverter.ToSingle(packet, 36), BitConverter.ToSingle(packet, 40))
-                        };
-                        if (!(hit.direction.sqrMagnitude <= 4f))
-                            hit.direction = Vector3.zero;
-                        bool accepted = target.Damage(hit);
-                        if (!accepted && !target.dead)
-                            break;
-                        float health = target.dead ? 0f : Mathf.Max(0f, target.health);
-                        log.LogInfo($"Applied PC1 damage | bot={actorIndex} | weaponKey={weaponKey:X8} | friendly={target.team == source.team} | damage={damage:F1} | health={health:F1}");
-                        PublishBotHit(target, health);
-                        break;
+                            Weapon weapon = ActiveWeapon(source);
+                            if (weapon == null || RemoteWeaponVisual.Key(weapon.weaponEntry) != weaponKey)
+                                weapon = null;
+                            var hit = new DamageInfo((DamageInfo.DamageSourceType)type, source, weapon)
+                            {
+                                healthDamage = damage,
+                                point = target.Position(),
+                                direction = new Vector3(BitConverter.ToSingle(packet, 32),
+                                    BitConverter.ToSingle(packet, 36), BitConverter.ToSingle(packet, 40))
+                            };
+                            if (!(hit.direction.sqrMagnitude <= 4f))
+                                hit.direction = Vector3.zero;
+                            if (target.Damage(hit) || target.dead)
+                                PublishBotHit(target, target.dead ? 0f : Mathf.Max(0f, target.health), hit);
+                        }
                     }
                 }
             }
 
             AcknowledgeAction(sequence, sender);
+        }
+
+        private static Actor FindDamageActor(ActorManager manager, int index)
+        {
+            if (index < 0 || index > RealBotSnapshot.ActorIdMask)
+                return null;
+            if (index < manager.actors.Count)
+            {
+                Actor candidate = manager.actors[index];
+                if (candidate != null && candidate.actorIndex == index)
+                    return candidate;
+            }
+            foreach (Actor actor in manager.actors)
+                if (actor != null && actor.actorIndex == index)
+                    return actor;
+            return null;
         }
 
         private void AcknowledgeAction(uint sequence, IPEndPoint sender)
@@ -793,7 +827,7 @@ namespace Ravenfield.BotDiagnostics
             writer.Write(DamageAckMagic);
             writer.Write(sequence);
             writer.Write(hostLife);
-            udp.Send(outgoing, DamageAckBytes, sender);
+            SendDamageReply(outgoing, DamageAckBytes, sender);
         }
 
         private void ApplyVehicleDamage(ActorManager manager, Actor source, byte[] packet, int id, float damage, int type)
@@ -820,14 +854,13 @@ namespace Ravenfield.BotDiagnostics
                 try
                 {
                     WriteHit(VehicleHitMagic, id, applied, vehicle.dead ? (byte)2 : !wasBurning && vehicle.burning ? (byte)1 : (byte)0);
-                    udp.Send(outgoing, HitBytes, activeClientEndpoint);
+                    SendDamageReply(outgoing, HitBytes, activeClientEndpoint);
                 }
                 catch (SocketException ex)
                 {
                     log.LogDebug($"Vehicle hit result send failed: {ex.SocketErrorCode}");
                 }
             }
-            log.LogInfo($"Applied PC1 vehicle damage | vehicle={vehicle.name} | damage={damage:F1} | health={vehicle.health:F1}");
         }
 
         private sealed class PendingDamage
@@ -1346,9 +1379,9 @@ namespace Ravenfield.BotDiagnostics
                 log.LogInfo($"Remote shot reply | shot={sequence} | result={result}");
                 return;
             }
-            if ((kind != HitMagic && kind != VehicleHitMagic) || packet.Length < HitBytes || packet.Length > HitBytes + 241 ||
+            if ((kind != HitMagic && kind != VehicleHitMagic) || packet.Length < HitBytes || packet.Length > HitBytes + 250 ||
                 (kind == HitMagic ? packet[20] > 1 : packet.Length != HitBytes || packet[20] > 2) ||
-                (receivedHit && unchecked((int)(sequence - lastHitSequence)) <= 0))
+                (receivedHit && unchecked((int)(lastHitSequence - sequence)) >= 256))
                 return;
 
             int id = BitConverter.ToInt32(packet, 12);
@@ -1356,38 +1389,72 @@ namespace Ravenfield.BotDiagnostics
             if ((kind == HitMagic && id < 0) || !(health >= 0f && health <= 10000f))
                 return;
 
+            if (!recentHitResults.Add(sequence))
+                return;
+            if (!receivedHit || unchecked((int)(sequence - lastHitSequence)) > 0)
+            {
+                int advance = unchecked((int)(sequence - lastHitSequence));
+                lastHitSequence = sequence;
+                if (advance > 256 || recentHitResults.Count > 256)
+                    recentHitResults.RemoveWhere(value => unchecked((int)(lastHitSequence - value)) >= 256);
+            }
             receivedHit = true;
-            lastHitSequence = sequence;
             bool dead = packet[20] == 1;
             Actor player = activeManager?.player;
-            if (player == null || IngameUI.instance == null)
+            if (player == null)
                 return;
             var info = new DamageInfo(DamageInfo.DamageSourceType.Unknown, player, ActiveWeapon(player));
             if (kind == VehicleHitMagic)
             {
                 Vehicle vehicle = vehicleVisuals?.FeedbackVehicle(id);
                 info.healthDamage = health;
-                IngameUI.OnDamageDealt(info, new HitInfo(vehicle), true);
+                if (IngameUI.instance != null)
+                    IngameUI.OnDamageDealt(info, new HitInfo(vehicle), true);
                 if (vehicle != null && packet[20] != 0 && KillIndicatorUi.instance != null)
                     ShowNativeKill(player, null, vehicle, packet[20] == 1);
                 return;
             }
-            log.LogInfo($"Host confirmed Bot hit | bot={id} | health={health:F1} | dead={dead}");
             Actor victim = null;
             bool showKillMessage = false;
             if (dead && packet.Length > HitBytes + 1)
             {
-                int team = (packet[HitBytes] & 0x7F) - 1;
+                int team = (packet[HitBytes] & 0x3F) - 1;
+                int nameOffset = HitBytes + 1;
+                if ((packet[HitBytes] & 0x40) != 0)
+                {
+                    if (packet.Length < nameOffset + 9)
+                        return;
+                    info.type = (DamageInfo.DamageSourceType)packet[nameOffset];
+                    info.healthDamage = BitConverter.ToSingle(packet, nameOffset + 1);
+                    IndexHostWeapons();
+                    uint weaponKey = BitConverter.ToUInt32(packet, nameOffset + 5);
+                    if (RemoteWeaponVisual.Key(info.sourceWeaponEntry) != weaponKey)
+                        info.sourceWeapon = null;
+                    if (DamageWeaponEntry != null && hostWeapons.TryGetValue(weaponKey, out var weaponEntry))
+                    {
+                        object boxed = info;
+                        DamageWeaponEntry.SetValue(boxed, weaponEntry);
+                        info = (DamageInfo)boxed;
+                    }
+                    nameOffset += 9;
+                }
                 if (team == 0 || team == 1)
                     victim = scoreboard?.GetActor(id, team,
-                        Encoding.UTF8.GetString(packet, HitBytes + 1, packet.Length - HitBytes - 1));
+                        Encoding.UTF8.GetString(packet, nameOffset, packet.Length - nameOffset));
                 showKillMessage = (packet[HitBytes] & 0x80) != 0;
             }
-            IngameUI.OnDamageDealt(info, victim == null ? default(HitInfo) : new HitInfo(victim), true);
-            if (victim != null && victim.controller is AiActorController controller && KillIndicatorUi.instance != null)
+            if (IngameUI.instance != null)
+                IngameUI.OnDamageDealt(info, victim == null ? default(HitInfo) : new HitInfo(victim), true);
+            if (victim != null && victim.controller is AiActorController controller)
             {
                 controller.modifier.showKillMessage = showKillMessage;
-                ShowNativeKill(player, victim, null, false);
+                victim.dead = true;
+                victim.health = 0f;
+                if (KillIndicatorUi.instance != null)
+                    ShowNativeKill(player, victim, null, false);
+                var events = Lua.RavenscriptManager.events;
+                events?.onActorDied?.Invoke(victim, player, false);
+                events?.onActorDiedInfo?.Invoke(victim, info, false);
             }
         }
 
@@ -1441,14 +1508,14 @@ namespace Ravenfield.BotDiagnostics
             if (actor == player && damage.sourceActor != null && damage.sourceActor.aiControlled && damage.sourceActor.team != actor.team)
                 log.LogInfo($"Host Bot hit remote player | sourceBot={damage.sourceActor.actorIndex} | type={damage.type} | seq={receiveSequence} | health={actor.health:F1} | dead={actor.dead}");
 
-            if (player == null || !actor.aiControlled || actor == player || damage.sourceActor != player ||
+            if (clientOwnsDamage || player == null || !actor.aiControlled || actor == player || damage.sourceActor != player ||
                 damage.type != DamageInfo.DamageSourceType.Projectile || !IsTestWeapon(damage.sourceWeapon) ||
                 Time.realtimeSinceStartup - lastHostShotAt > 5f)
                 return;
 
             float health = actor.dead ? 0f : Mathf.Max(0f, actor.health);
             log.LogInfo($"Host remote shot hit Bot | bot={actor.actorIndex} | friendly={actor.team == player.team} | health={health:F1} | dead={actor.dead}");
-            PublishBotHit(actor, health);
+            PublishBotHit(actor, health, damage);
         }
 
         internal void RecordHostDamage(Actor actor, DamageInfo damage)
@@ -1471,7 +1538,7 @@ namespace Ravenfield.BotDiagnostics
             writer.Write(outcome);
         }
 
-        private void PublishBotHit(Actor actor, float health)
+        private void PublishBotHit(Actor actor, float health, DamageInfo damage)
         {
             WriteHit(HitMagic, actor.actorIndex, health, actor.dead ? (byte)1 : (byte)0);
             try
@@ -1480,15 +1547,21 @@ namespace Ravenfield.BotDiagnostics
                 {
                     string name = actor.name ?? "";
                     byte[] nameBytes = Encoding.UTF8.GetBytes(name.Substring(0, Mathf.Min(name.Length, 60)));
-                    var packet = new byte[HitBytes + 1 + nameBytes.Length];
+                    var packet = new byte[HitBytes + 10 + nameBytes.Length];
                     Buffer.BlockCopy(outgoing, 0, packet, 0, HitBytes);
-                    bool show = actor.controller is AiActorController ai && ai.modifier.showKillMessage;
-                    packet[HitBytes] = (byte)((actor.team + 1) | (show ? 0x80 : 0));
-                    Buffer.BlockCopy(nameBytes, 0, packet, HitBytes + 1, nameBytes.Length);
-                    udp.Send(packet, packet.Length, activeClientEndpoint);
+                    bool show = !actor.aiControlled || (actor.controller is AiActorController ai && ai.modifier.showKillMessage);
+                    packet[HitBytes] = (byte)((actor.team + 1) | 0x40 | (show ? 0x80 : 0));
+                    packet[HitBytes + 1] = (byte)damage.type;
+                    Buffer.BlockCopy(BitConverter.GetBytes(damage.healthDamage), 0, packet, HitBytes + 2, 4);
+                    uint weaponKey = RemoteWeaponVisual.Key(damage.sourceWeaponEntry ?? damage.sourceWeapon?.weaponEntry);
+                    Buffer.BlockCopy(BitConverter.GetBytes(weaponKey), 0, packet, HitBytes + 6, 4);
+                    Buffer.BlockCopy(nameBytes, 0, packet, HitBytes + 10, nameBytes.Length);
+                    SendDamageReply(packet, packet.Length, activeClientEndpoint);
+                    if (repeatKills.Count < 256)
+                        repeatKills.Enqueue((packet, Time.realtimeSinceStartup + 0.15f));
                 }
                 else
-                    udp.Send(outgoing, HitBytes, activeClientEndpoint);
+                    SendDamageReply(outgoing, HitBytes, activeClientEndpoint);
             }
             catch (SocketException ex)
             {

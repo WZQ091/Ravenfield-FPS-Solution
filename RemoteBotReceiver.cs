@@ -90,8 +90,10 @@ namespace Ravenfield.BotDiagnostics
             if (updateMap)
                 nextMapUpdate = now + 0.1f;
             vehicles.Update(now, renderTime, blend, updateMap);
-            foreach (Proxy proxy in proxies.Values)
+            Scoreboard.RefreshSquad();
+            foreach (var entry in proxies)
             {
+                Proxy proxy = entry.Value;
                 if (proxy.VehicleId != 0 && vehicles.TryGetSeatPose(proxy.VehicleId, proxy.SeatIndex,
                     out Vector3 seatPosition, out Quaternion seatRotation))
                     proxy.Transform.SetPositionAndRotation(seatPosition,
@@ -112,8 +114,10 @@ namespace Ravenfield.BotDiagnostics
                         MinimapUi.instance.infantryBlipTexture, visible);
                 }
                 proxy.Soldier?.Animate(renderTime, proxy.State, proxy.HostMovement, proxy.AimLayer, proxy.SeatPose);
-                if ((proxy.State & (RealBotSnapshot.Seated | RealBotSnapshot.EnclosedSeat)) == RealBotSnapshot.Seated)
+                if ((proxy.State & RealBotSnapshot.EnclosedSeat) == 0 &&
+                    (proxy.State & (RealBotSnapshot.Seated | RealBotSnapshot.Prone | RealBotSnapshot.LiveRagdoll)) != 0)
                     proxy.Soldier?.AlignOccupantHitbox(proxy.DamageTarget);
+                Scoreboard.UpdateSquadPose(entry.Key, proxy.Transform.position, proxy.Transform.rotation);
             }
         }
 
@@ -143,7 +147,9 @@ namespace Ravenfield.BotDiagnostics
                     Scoreboard.Receive(packet);
                 return;
             }
-            if (packet.Length == MatchScoreLink.Bytes && BitConverter.ToUInt32(packet, 0) == MatchScoreLink.Magic)
+            if ((packet.Length == MatchScoreLink.Bytes && BitConverter.ToUInt32(packet, 0) == MatchScoreLink.Magic) ||
+                (packet.Length >= 11 && packet.Length <= AdvancedMatchScore.MaxBytes &&
+                 BitConverter.ToUInt32(packet, 0) == AdvancedMatchScore.Magic))
             {
                 if (worldCoordinates && sender != null)
                     scores.Receive(packet);
@@ -299,17 +305,21 @@ namespace Ravenfield.BotDiagnostics
             int recordBytes = RealBotSnapshot.GetRecordBytes(BitConverter.ToUInt32(packet, 0));
             bool hasAnimation = recordBytes >= RealBotSnapshot.AnimationRecordBytes;
             uint format = BitConverter.ToUInt32(packet, 0);
-            bool hasNativePose = format == RealBotSnapshot.NativePoseMagic;
+            bool hasNativePose = format == RealBotSnapshot.NativePoseMagic || format == RealBotSnapshot.LiveRagdollMagic;
             bool hasTacticalState = hasNativePose || format == RealBotSnapshot.TacticalMagic || format == RealBotSnapshot.VehicleSeatMagic;
             for (int i = 0; i < count; i++)
             {
                 int offset = RealBotSnapshot.HeaderBytes + i * recordBytes;
                 int state = BitConverter.ToInt32(packet, offset);
                 int id = state & RealBotSnapshot.ActorIdMask;
+                bool liveRagdoll = (state & RealBotSnapshot.LiveRagdoll) != 0;
+                if (liveRagdoll)
+                    state &= ~(RealBotSnapshot.Seated | RealBotSnapshot.EnclosedSeat);
                 var position = new Vector3(BitConverter.ToSingle(packet, offset + 4),
                     BitConverter.ToSingle(packet, offset + 8), BitConverter.ToSingle(packet, offset + 12));
                 if ((state & RealBotSnapshot.Dead) != 0)
                 {
+                    Scoreboard.RemoveSquadMember(id);
                     if (proxies.TryGetValue(id, out Proxy deadProxy) && deadProxy.Soldier != null)
                     {
                         if (deadProxy.DamageTarget != null)
@@ -329,14 +339,14 @@ namespace Ravenfield.BotDiagnostics
                     (state & RealBotSnapshot.RedTeam) != 0 ? 1 : 0);
                 Proxy proxy = proxies[id];
                 proxy.State = state;
-                int vehicleId = recordBytes >= RealBotSnapshot.VehicleSeatRecordBytes ? BitConverter.ToInt32(packet, offset + 38) : 0;
+                int vehicleId = !liveRagdoll && recordBytes >= RealBotSnapshot.VehicleSeatRecordBytes ? BitConverter.ToInt32(packet, offset + 38) : 0;
                 if (proxy.Pose == null || proxy.VehicleId != vehicleId)
                     proxy.Pose = new BufferedPose();
                 proxy.VehicleId = vehicleId;
                 proxy.Pose.Set(now, position, Quaternion.Euler(0f, BitConverter.ToSingle(packet, offset + 16), 0f), 20f);
                 proxy.SeatIndex = recordBytes >= RealBotSnapshot.VehicleSeatRecordBytes ? BitConverter.ToInt16(packet, offset + 42) : -1;
                 if (hasNativePose && BitConverter.ToUInt32(packet, offset + RealBotSnapshot.VehicleSeatRecordBytes + 6) != 0)
-                    proxy.Soldier?.ReceiveNativePose(packet, offset + RealBotSnapshot.VehicleSeatRecordBytes, now);
+                    proxy.Soldier?.ReceiveNativePose(packet, offset + RealBotSnapshot.VehicleSeatRecordBytes, now, liveRagdoll);
                 if (hasTacticalState && proxy.MapBlip == null)
                     proxy.MapBlip = new TacticalMapBlip();
                 if (hasAnimation)
@@ -363,6 +373,7 @@ namespace Ravenfield.BotDiagnostics
                     removedIds.Add(id);
             foreach (int id in removedIds)
             {
+                Scoreboard.RemoveSquadMember(id);
                 proxies[id].MapBlip?.Clear();
                 Object.Destroy(proxies[id].Transform.gameObject);
                 proxies.Remove(id);
@@ -458,6 +469,26 @@ namespace Ravenfield.BotDiagnostics
                 if ((point - explosion.point).sqrMagnitude > radius * radius)
                     continue;
                 target.Damage(ActorManager.EvaluateExplosionDamage(explosion, point, false));
+            }
+        }
+
+        internal void ResolveExposedPassengerHit(Ray ray, ref RaycastHit hit)
+        {
+            if (hit.collider == null || !(hit.collider.GetComponentInParent<RemoteVehicleDamageTarget>() is RemoteVehicleDamageTarget hull) ||
+                !hull.TryResolveHullHit(ray, ref hit))
+                return;
+
+            // A coarse hull collider may overlap the exposed rider. Require a hit on
+            // that vehicle's occupant capsule close to the original hull contact.
+            float distance = hit.distance + 0.85f;
+            foreach (Proxy proxy in proxies.Values)
+            {
+                if (proxy.VehicleId != hull.VehicleId || proxy.DamageTarget == null ||
+                    (proxy.State & (RealBotSnapshot.Seated | RealBotSnapshot.EnclosedSeat)) != RealBotSnapshot.Seated ||
+                    !proxy.DamageTarget.Raycast(ray, distance, out RaycastHit passengerHit))
+                    continue;
+                hit = passengerHit;
+                distance = passengerHit.distance;
             }
         }
 

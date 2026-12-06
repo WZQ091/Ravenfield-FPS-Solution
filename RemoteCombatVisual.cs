@@ -8,6 +8,7 @@ namespace Ravenfield.BotDiagnostics
 {
     internal sealed class RemoteCombatVisual
     {
+        private const float MountedLoopFadeSeconds = 0.12f;
         private readonly ManualLogSource log;
         private CombatAssets assets = new CombatAssets();
         private readonly Dictionary<int, Flight> flights = new Dictionary<int, Flight>();
@@ -15,6 +16,8 @@ namespace Ravenfield.BotDiagnostics
         private readonly Dictionary<(GameObject, bool), Template> templates = new Dictionary<(GameObject, bool), Template>();
         private readonly List<Effect> pending = new List<Effect>();
         private readonly Queue<GameObject> effects = new Queue<GameObject>();
+        private readonly List<GameObject> explosionEffects = new List<GameObject>();
+        private readonly List<(GameObject Instance, float StopAt)> smokeStops = new List<(GameObject, float)>();
         private readonly List<AudioSource> explosionVoices = new List<AudioSource>();
         private readonly List<int> removed = new List<int>();
         private Transform stage;
@@ -95,9 +98,10 @@ namespace Ravenfield.BotDiagnostics
                         if (near && !vehicles.HasNativeWreck(frame.Id) &&
                             assets.Vehicles.TryGetValue(frame.Asset, out Vehicle vehicle) && vehicle != null)
                         {
-                            QueueParticle(vehicle.deathParticles, vehicle.transform, frame.Position, Quaternion.Euler(frame.Vector), root, 6f);
+                            Vector3 position = vehicles.ExplosionPosition(frame.Id, frame.Position);
+                            QueueParticle(vehicle.deathParticles, vehicle.transform, position, Quaternion.Euler(frame.Vector), root, 0f);
                             AudioSource audio = CombatAssets.VehicleDeathAudio(vehicle);
-                            PlayExplosionClip(audio, frame.Position, root);
+                            PlayExplosionClip(audio, position, root);
                         }
                         break;
                     case CombatEvent.Muzzle:
@@ -109,12 +113,17 @@ namespace Ravenfield.BotDiagnostics
                             if (muzzle == null)
                                 assets.Particles.TryGetValue(frame.Asset, out muzzle);
                             if (muzzle != null)
-                                QueueEffect(muzzle.gameObject, frame.Position, Quaternion.Euler(frame.Vector), root, 0.65f);
+                                QueueEffect(muzzle.gameObject, frame.Position, Quaternion.Euler(frame.Vector), root, 0.65f, oneBurst: true);
                         }
                         break;
                     case CombatEvent.StopLoop:
-                        if (voices.TryGetValue(frame.Id, out Voice voice) && voice.Source != null && voice.Source.loop)
-                            voice.Source.Stop();
+                        if (voices.TryGetValue(frame.Id, out Voice voice) && voice.Source != null && voice.FireLoop)
+                        {
+                            if (voice.Mounted && !voice.FixedTurret)
+                                BeginMountedFade(voice, now);
+                            else
+                                voice.Source.Stop();
+                        }
                         break;
                     case CombatEvent.WeaponClip:
                     case CombatEvent.WeaponLoop:
@@ -137,7 +146,7 @@ namespace Ravenfield.BotDiagnostics
             }
             flight.TargetRotation = Quaternion.Euler(frame.Vector);
             flight.Correction = frame.Position - flight.Position;
-            flight.MotionDeadline = now + 0.7f;
+            flight.MotionDeadline = now + 2.5f;
         }
 
         private void Launch(CombatFrame frame, Transform root, float now)
@@ -198,10 +207,18 @@ namespace Ravenfield.BotDiagnostics
             ParticleSystem impact = explosive != null ? explosive.impactParticles : grenade.explosionParticles;
             GameObject extra = explosive != null ? explosive.activateOnExplosion : grenade.activateOnExplosion;
             bool useExtra = extra != null && extra != prefab;
-            if (!useExtra || impact == null || !impact.transform.IsChildOf(extra.transform))
-                QueueParticle(impact, prefab.transform, frame.Position, rotation, root, 6f);
+            bool sharedEffect = useExtra && impact != null && impact.transform.IsChildOf(extra.transform);
+            // Match the original projectile timers. StopSmoke stops emission, then
+            // CleanupDelayed leaves five seconds for the remaining particles.
+            float stopSmoke = explosive != null ? Mathf.Max(0f, explosive.smokeTime) : -1f;
+            float cleanup = explosive != null ? stopSmoke + 5f : Mathf.Max(0f, grenade.cleanupTime);
+            float deactivate = explosive != null ? explosive.deactivateAgainTime : grenade.deactivateAgainTime;
+            float extraLifetime = deactivate > 0f ? (cleanup > 0f ? Mathf.Min(cleanup, deactivate) : deactivate) : cleanup;
+            if (!sharedEffect)
+                QueueParticle(impact, prefab.transform, frame.Position, rotation, root, cleanup, stopSmoke);
             if (useExtra)
-                QueueRelative(extra, prefab.transform, frame.Position, rotation, root, 6f);
+                QueueRelative(extra, prefab.transform, frame.Position, rotation, root, extraLifetime,
+                    sharedEffect ? stopSmoke : -1f);
             AudioSource sound = explosive != null ? CombatAssets.ExplosionAudio(explosive) : null;
             PlayExplosionClip(sound != null ? sound : prefab.GetComponent<AudioSource>(), frame.Position, root);
             if (!reportedExplosion)
@@ -212,25 +229,49 @@ namespace Ravenfield.BotDiagnostics
         }
 
         private void QueueParticle(ParticleSystem particle, Transform source, Vector3 position,
-            Quaternion rotation, Transform root, float lifetime)
+            Quaternion rotation, Transform root, float lifetime, float stopSmoke = -1f)
         {
             if (particle != null)
-                QueueRelative(particle.gameObject, source, position, rotation, root, lifetime);
+                QueueRelative(particle.gameObject, source, position, rotation, root, lifetime, stopSmoke);
         }
 
         private void QueueRelative(GameObject effect, Transform source, Vector3 position,
-            Quaternion rotation, Transform root, float lifetime)
+            Quaternion rotation, Transform root, float lifetime, float stopSmoke = -1f)
         {
             Quaternion original = Quaternion.Inverse(source.rotation);
             QueueEffect(effect, position + rotation * (original * (effect.transform.position - source.position)),
-                rotation * original * effect.transform.rotation, root, lifetime);
+                rotation * original * effect.transform.rotation, root, lifetime, stopSmoke: stopSmoke);
         }
 
-        private void QueueEffect(GameObject asset, Vector3 position, Quaternion rotation, Transform root, float lifetime)
+        private void QueueEffect(GameObject asset, Vector3 position, Quaternion rotation, Transform root, float lifetime,
+            bool oneBurst = false, float stopSmoke = -1f)
         {
             if (pending.Count >= 64)
                 return;
-            pending.Add(new Effect { Template = GetTemplate(asset, false, root), Position = position, Rotation = rotation, Lifetime = lifetime });
+            pending.Add(new Effect { Template = GetTemplate(asset, false, root), Position = position, Rotation = rotation,
+                Lifetime = lifetime > 0f ? lifetime : ParticleLifetime(asset), OneBurst = oneBurst, StopSmoke = stopSmoke });
+        }
+
+        private static float ParticleLifetime(GameObject asset)
+        {
+            float duration = 1f;
+            foreach (ParticleSystem particle in asset.GetComponentsInChildren<ParticleSystem>(true))
+            {
+                var main = particle.main;
+                duration = Mathf.Max(duration, main.duration + MaxParticleTime(main.startDelay) +
+                    MaxParticleTime(main.startLifetime));
+            }
+            return duration;
+        }
+
+        private static float MaxParticleTime(ParticleSystem.MinMaxCurve value)
+        {
+            if (value.mode == ParticleSystemCurveMode.Constant || value.mode == ParticleSystemCurveMode.TwoConstants)
+                return value.constantMax;
+            float max = 0f;
+            for (int i = 0; i <= 16; i++)
+                max = Mathf.Max(max, value.Evaluate(i / 16f, 1f));
+            return max;
         }
 
         private Template GetTemplate(GameObject source, bool flight, Transform root)
@@ -326,18 +367,35 @@ namespace Ravenfield.BotDiagnostics
 
         private void PlayWeapon(CombatFrame frame, Transform root, float now, VehicleVisualLink vehicles, Camera camera)
         {
-            bool mounted = frame.Vector.x == 1f;
+            bool mounted = frame.Vector.x >= 1f;
+            int weaponLocation = (int)frame.Vector.x - 2;
+            bool oneShot = weaponLocation >= 0 && (weaponLocation & 1) != 0;
             int vehicleId = mounted ? unchecked((int)(((uint)(frame.Vector.y * 65536f) << 16) |
                 (uint)(frame.Vector.z * 65536f))) : 0;
+            int flags = Mathf.RoundToInt((frame.Vector.x - (int)frame.Vector.x) * 16f);
+            bool hasPlaybackFlags = (flags & 1) != 0;
+            bool fixedTurret = mounted && ((flags & 4) != 0 ||
+                vehicles.IsFixedTurret(vehicleId));
+            if (mounted && vehicles.HasDestroyedVehicle(vehicleId))
+                return;
             if (mounted && vehicles.IsControlledLocally(vehicleId))
             {
                 if (voices.TryGetValue(frame.Id, out Voice previous) && previous.Source != null)
                     previous.Source.Stop();
                 return;
             }
-            if (!assets.Clips.TryGetValue(frame.Asset, out AudioClip clip) || clip == null)
+            MountedWeapon weapon = weaponLocation < 0 ? null : vehicles.FindMountedAudioWeapon(vehicleId,
+                (weaponLocation / 2) / 256, (weaponLocation / 2) % 256);
+            AudioSource original = weapon != null ? weapon.GetComponent<AudioSource>() : null;
+            // Fixed turrets may arrive before their vehicle snapshot. Wait for the exact audio
+            // profile instead of momentarily playing the MG loop with a generic emitter.
+            if (fixedTurret && weaponLocation >= 0 && original == null)
                 return;
-            if (!voices.TryGetValue(frame.Id, out Voice voice))
+            AudioClip clip = FindMountedClip(weapon, original, frame.Asset, oneShot);
+            if (clip == null && (!assets.Clips.TryGetValue(frame.Asset, out clip) || clip == null))
+                return;
+            bool existing = voices.TryGetValue(frame.Id, out Voice voice);
+            if (!existing)
             {
                 if (voices.Count >= 24)
                     return;
@@ -348,13 +406,18 @@ namespace Ravenfield.BotDiagnostics
             }
             AudioSource audio = voice.Source;
             bool loop = frame.Kind == CombatEvent.WeaponLoop;
+            bool continuing = existing && voice.FireLoop && audio.clip == clip;
+            bool useNativeLoop = loop && (!hasPlaybackFlags || (flags & 8) != 0);
+            voice.FireLoop = loop;
             voice.Mounted = mounted;
+            voice.FixedTurret = fixedTurret;
             voice.VehicleId = vehicleId;
-            if (voice.Mounted && voice.AudioKey != frame.Asset &&
-                assets.MountedAudio.TryGetValue(frame.Asset, out AudioSource original) && original != null)
+            if (mounted && original == null)
+                assets.MountedAudio.TryGetValue(frame.Asset, out original);
+            if (original != null && voice.AudioTemplate != original)
             {
                 CopyMountedAudio(original, audio);
-                voice.AudioKey = frame.Asset;
+                voice.AudioTemplate = original;
             }
             audio.transform.position = frame.Position;
             if (mounted && camera != null && !GameManager.IsSpectating())
@@ -366,17 +429,33 @@ namespace Ravenfield.BotDiagnostics
             voice.Volume = voice.Mounted ? Mathf.Clamp01(frame.A) : Mathf.Clamp(frame.A * 0.65f, 0f, 0.65f);
             audio.volume = voice.Mounted ? voice.Volume : voice.Volume / Mathf.Sqrt(Mathf.Max(1, voices.Count));
             audio.pitch = Mathf.Clamp(frame.B, 0.25f, 3f);
+            voice.FadeUntil = 0f;
             voice.Expires = now + (loop ? 0.55f : Mathf.Clamp(clip.length + 0.15f, 0.2f, 8f));
-            if (loop && audio.loop && audio.isPlaying && audio.clip == clip)
-                return; // Moving/updating a loop never restarts it.
-            if (!loop && now - voice.LastOneShot < 0.025f)
+            if (loop && continuing && (hasPlaybackFlags ? (flags & 2) == 0 : audio.isPlaying))
+                return;
+            if (!loop && !mounted && now - voice.LastOneShot < 0.025f)
                 return;
             if (!loop)
                 voice.LastOneShot = now;
             audio.Stop();
-            audio.clip = clip;
-            audio.loop = loop;
-            audio.Play();
+            audio.loop = useNativeLoop;
+            if (oneShot)
+                audio.PlayOneShot(clip);
+            else
+            {
+                audio.clip = clip;
+                audio.Play();
+            }
+        }
+
+        private static AudioClip FindMountedClip(MountedWeapon weapon, AudioSource source, uint key, bool oneShot)
+        {
+            if (oneShot && weapon?.fireClips != null)
+                foreach (AudioClip candidate in weapon.fireClips)
+                    if (candidate != null && CombatAssets.ClipKey(candidate) == key)
+                        return candidate;
+            AudioClip clip = source != null ? source.clip : null;
+            return clip != null && CombatAssets.ClipKey(clip) == key ? clip : null;
         }
 
         private static void CopyMountedAudio(AudioSource source, AudioSource target)
@@ -390,8 +469,31 @@ namespace Ravenfield.BotDiagnostics
             target.spread = source.spread;
             target.priority = source.priority;
             target.reverbZoneMix = source.reverbZoneMix;
+            target.panStereo = source.panStereo;
+            target.spatialize = source.spatialize;
+            target.bypassEffects = source.bypassEffects;
+            target.bypassListenerEffects = source.bypassListenerEffects;
+            target.bypassReverbZones = source.bypassReverbZones;
             if (source.rolloffMode == AudioRolloffMode.Custom)
                 target.SetCustomCurve(AudioSourceCurveType.CustomRolloff, source.GetCustomCurve(AudioSourceCurveType.CustomRolloff));
+            CopyAudioCurve(source, target, AudioSourceCurveType.SpatialBlend);
+            CopyAudioCurve(source, target, AudioSourceCurveType.Spread);
+            CopyAudioCurve(source, target, AudioSourceCurveType.ReverbZoneMix);
+        }
+
+        private static void CopyAudioCurve(AudioSource source, AudioSource target, AudioSourceCurveType type)
+        {
+            AnimationCurve curve = source.GetCustomCurve(type);
+            if (curve != null && curve.length > 0)
+                target.SetCustomCurve(type, curve);
+        }
+
+        private static void BeginMountedFade(Voice voice, float now)
+        {
+            if (voice.FadeUntil > 0f)
+                return;
+            voice.FadeUntil = now + MountedLoopFadeSeconds;
+            voice.Expires = voice.FadeUntil;
         }
 
         private void PlayExplosionClip(AudioSource source, Vector3 position, Transform root)
@@ -410,7 +512,7 @@ namespace Ravenfield.BotDiagnostics
                 Mathf.Sqrt(1f + explosionVoices.Count);
             audio.Play();
             explosionVoices.Add(audio);
-            KeepEffect(emitter, Mathf.Clamp(source.clip.length, 0.2f, 8f));
+            Object.Destroy(emitter, Mathf.Max(0.2f, source.clip.length / Mathf.Max(0.01f, Mathf.Abs(audio.pitch))));
         }
 
         private static AudioSource NewAudio(GameObject root)
@@ -465,32 +567,81 @@ namespace Ravenfield.BotDiagnostics
                 Effect effect = pending[i];
                 if (effect.Template.BuiltAt == Time.frameCount)
                     continue;
-                GameObject instance = Spawn(effect.Template, root, effect.Position, effect.Rotation, true, effect.Lifetime < 1f);
+                GameObject instance = Spawn(effect.Template, root, effect.Position, effect.Rotation, true, effect.OneBurst);
                 if (instance != null)
-                    KeepEffect(instance, effect.Lifetime);
+                {
+                    KeepEffect(instance, effect.Lifetime, effect.OneBurst);
+                    if (effect.StopSmoke >= 0f && effect.StopSmoke < effect.Lifetime)
+                        smokeStops.Add((instance, Time.time + effect.StopSmoke));
+                }
                 pending.RemoveAt(i);
+            }
+            for (int i = smokeStops.Count - 1; i >= 0; i--)
+            {
+                var smoke = smokeStops[i];
+                if (smoke.Instance != null && Time.time < smoke.StopAt)
+                    continue;
+                if (smoke.Instance != null)
+                    foreach (ParticleSystem particle in smoke.Instance.GetComponentsInChildren<ParticleSystem>())
+                        particle.Stop(false, ParticleSystemStopBehavior.StopEmitting);
+                smokeStops.RemoveAt(i);
             }
             removed.Clear();
             foreach (var entry in voices)
-                if (entry.Value.Source == null || now >= entry.Value.Expires ||
-                    (entry.Value.Mounted && vehicles.IsControlledLocally(entry.Value.VehicleId)))
+            {
+                Voice voice = entry.Value;
+                bool remove = voice.Source == null || (voice.Mounted && vehicles.IsControlledLocally(voice.VehicleId));
+                if (!remove && voice.Mounted && voice.FireLoop && vehicles.HasDestroyedVehicle(voice.VehicleId))
                 {
-                    if (entry.Value.Source != null)
-                        Object.Destroy(entry.Value.Source.gameObject);
-                    removed.Add(entry.Key);
+                    if (voice.FixedTurret)
+                        remove = true;
+                    else
+                        BeginMountedFade(voice, now);
                 }
+                if (!remove && now >= voice.Expires)
+                {
+                    if (voice.Mounted && !voice.FixedTurret && voice.FireLoop && voice.Source.isPlaying && voice.FadeUntil == 0f)
+                        BeginMountedFade(voice, now);
+                    else
+                        remove = true;
+                }
+                if (!remove)
+                    continue;
+                if (voice.Source != null)
+                {
+                    voice.Source.Stop();
+                    Object.Destroy(voice.Source.gameObject);
+                }
+                removed.Add(entry.Key);
+            }
             foreach (int id in removed)
                 voices.Remove(id);
             float gain = 1f / Mathf.Sqrt(Mathf.Max(1, voices.Count));
             foreach (Voice voice in voices.Values)
-                voice.Source.volume = voice.Mounted ? voice.Volume : voice.Volume * gain;
+            {
+                float fade = voice.FadeUntil > 0f ? Mathf.Clamp01((voice.FadeUntil - now) / MountedLoopFadeSeconds) : 1f;
+                voice.Source.volume = voice.Volume * (voice.Mounted ? fade : gain);
+            }
         }
 
-        private void KeepEffect(GameObject effect, float lifetime)
+        private void KeepEffect(GameObject effect, float lifetime, bool oneBurst)
         {
-            while (effects.Count >= 48)
-                Object.Destroy(effects.Dequeue());
-            effects.Enqueue(effect);
+            if (oneBurst)
+            {
+                while (effects.Count >= 48)
+                    Object.Destroy(effects.Dequeue());
+                effects.Enqueue(effect);
+            }
+            else
+            {
+                explosionEffects.RemoveAll(instance => instance == null);
+                if (explosionEffects.Count >= 128)
+                {
+                    Object.Destroy(explosionEffects[0]);
+                    explosionEffects.RemoveAt(0);
+                }
+                explosionEffects.Add(effect);
+            }
             Object.Destroy(effect, lifetime);
         }
 
@@ -500,6 +651,8 @@ namespace Ravenfield.BotDiagnostics
             voices.Clear();
             pending.Clear();
             effects.Clear();
+            explosionEffects.Clear();
+            smokeStops.Clear();
             explosionVoices.Clear();
             templates.Clear();
             assets = new CombatAssets();
@@ -520,11 +673,14 @@ namespace Ravenfield.BotDiagnostics
         private sealed class Voice
         {
             public bool Mounted;
+            public bool FixedTurret;
+            public bool FireLoop;
             public int VehicleId;
-            public uint AudioKey;
+            public AudioSource AudioTemplate;
             public AudioSource Source;
             public float Expires;
             public float Volume;
+            public float FadeUntil;
             public float LastOneShot = float.NegativeInfinity;
         }
 
@@ -542,6 +698,8 @@ namespace Ravenfield.BotDiagnostics
             public Vector3 Position;
             public Quaternion Rotation;
             public float Lifetime;
+            public bool OneBurst;
+            public float StopSmoke;
         }
     }
 }

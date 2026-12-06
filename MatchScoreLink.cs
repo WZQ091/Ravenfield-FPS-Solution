@@ -35,7 +35,8 @@ namespace Ravenfield.BotDiagnostics
             AccessTools.MethodDelegate<Action<BattleMode, int>>(AccessTools.DeclaredMethod(typeof(BattleMode), "UpdateTicketLabel"));
 
         internal static bool ApplyingVictory { get; private set; }
-        internal static bool Supported => GameModeBase.activeGameMode is BattleMode || GameModeBase.activeGameMode is PointMatch;
+        internal static bool Supported => GameModeBase.activeGameMode is BattleMode || GameModeBase.activeGameMode is PointMatch ||
+            AdvancedMatchScore.Supports(GameModeBase.activeGameMode);
 
         internal static void Send(Action<byte[], int> send)
         {
@@ -59,7 +60,10 @@ namespace Ravenfield.BotDiagnostics
                 Write(data, 18, BlueFlags(point)); Write(data, 22, RedFlags(point));
             }
             else
+            {
+                AdvancedMatchScore.Send(send, ++sendSequence);
                 return;
+            }
             Write(data, 0, unchecked((int)Magic));
             Write(data, 4, unchecked((int)++sendSequence));
             int winner = VictoryUi.instance != null && VictoryUi.GameHasEnded() ? GameManager.gameResult.winningTeam : -1;
@@ -73,6 +77,12 @@ namespace Ravenfield.BotDiagnostics
             uint next = BitConverter.ToUInt32(data, 4);
             if (current == mode && received && unchecked((int)(next - sequence)) <= 0)
                 return;
+            if (BitConverter.ToUInt32(data, 0) == AdvancedMatchScore.Magic)
+            {
+                if (AdvancedMatchScore.Apply(current, data))
+                    Accept(current, next, data[9]);
+                return;
+            }
             int a = BitConverter.ToInt32(data, 10), b = BitConverter.ToInt32(data, 14);
             int c = BitConverter.ToInt32(data, 18), d = BitConverter.ToInt32(data, 22);
             if (data[8] == 1 && current is BattleMode battle)
@@ -106,17 +116,22 @@ namespace Ravenfield.BotDiagnostics
             }
             else
                 return;
+            Accept(current, next, data[9]);
+        }
+
+        private void Accept(GameModeBase current, uint next, byte winner)
+        {
             mode = current;
             received = true;
             sequence = next;
-            if (data[9] >= 1 && data[9] <= 2 && VictoryUi.instance != null && !VictoryUi.GameHasEnded())
+            if (winner >= 1 && winner <= 2 && VictoryUi.instance != null && !VictoryUi.GameHasEnded())
             {
                 ApplyingVictory = true;
                 try
                 {
                     if (current is PointMatch match)
                         PointMatchOver(match) = true;
-                    current.Win(data[9] - 1);
+                    current.Win(winner - 1);
                 }
                 finally { ApplyingVictory = false; }
             }

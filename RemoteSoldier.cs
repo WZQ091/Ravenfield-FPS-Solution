@@ -58,10 +58,10 @@ namespace Ravenfield.BotDiagnostics
 
         public void SetWeapon(uint key) => nativeVisual?.SetWeapon(key);
 
-        internal void ReceiveNativePose(byte[] packet, int offset, float time) =>
-            nativeVisual?.ReceiveNativePose(packet, offset, time);
+        internal void ReceiveNativePose(byte[] packet, int offset, float time, bool ragdoll) =>
+            nativeVisual?.ReceiveNativePose(packet, offset, time, ragdoll);
 
         public void Animate(float renderTime, int state, Vector2? hostMovement, float aimLayer, int seatPose) =>
-            nativeVisual?.Animate(renderTime, state, hostMovement, aimLayer, seatPose);
+            nativeVisual?.Animate(renderTime, state, hostMovement, aimLayer, seatPose, Transform);
     }
 }

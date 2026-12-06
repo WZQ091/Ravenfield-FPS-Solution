@@ -207,7 +207,7 @@ namespace Ravenfield.BotDiagnostics
             int count = 0;
             foreach (Actor actor in manager.actors)
             {
-                if (actor == null || !actor.aiControlled || actor.controller == null || BotDiagnosticsPlugin.IsLinkedRemoteActor(actor) ||
+                if (actor == null || (!actor.aiControlled && actor != manager.player) || actor.controller == null || BotDiagnosticsPlugin.IsLinkedRemoteActor(actor) ||
                     actor.actorIndex < 0 || actor.actorIndex > RealBotSnapshot.ActorIdMask)
                     continue;
 
@@ -223,12 +223,13 @@ namespace Ravenfield.BotDiagnostics
             previousCount = count;
 
             snapshot.SetLength(0);
-            writer.Write(RealBotSnapshot.NativePoseMagic);
+            writer.Write(RealBotSnapshot.LiveRagdollMagic);
             writer.Write(sequence++);
             writer.Write((ushort)count);
             for (int i = 0; i < count; i++)
             {
                 Actor actor = tracked[i];
+                long recordStart = snapshot.Position;
                 Vector3 position = actor.dead ? Vector3.zero : actor.Position();
                 Vector3 forward = actor.dead ? Vector3.forward : actor.controller.FacingDirection();
                 Animator animator = actor.dead ? null : actor.animator;
@@ -245,7 +246,7 @@ namespace Ravenfield.BotDiagnostics
                             forward = aim;
                     }
                 }
-                writer.Write(actor.actorIndex | (actor.team == 1 ? RealBotSnapshot.RedTeam : 0) |
+                int state = actor.actorIndex | (actor.team == 1 ? RealBotSnapshot.RedTeam : 0) |
                     (actor.dead ? RealBotSnapshot.Dead : 0) |
                     (actor.stance == Actor.Stance.Crouch ? RealBotSnapshot.Crouched : 0) |
                     (actor.stance == Actor.Stance.Prone ? RealBotSnapshot.Prone : 0) |
@@ -257,11 +258,13 @@ namespace Ravenfield.BotDiagnostics
                     (!actor.dead && actor.parachuteDeployed ? RealBotSnapshot.Parachuting : 0) |
                     (animator != null && animator.GetBool(Actor.ANIM_PAR_FALLING) ? RealBotSnapshot.Falling : 0) |
                     (!actor.dead && actor.IsHighlighted() ? RealBotSnapshot.Highlighted : 0) |
-                    (!actor.dead && actor.IsAiming() ? RealBotSnapshot.Aiming : 0));
+                    (!actor.dead && actor.IsAiming() ? RealBotSnapshot.Aiming : 0);
+                writer.Write(state);
                 writer.Write(position.x);
                 writer.Write(position.y);
                 writer.Write(position.z);
-                writer.Write(Mathf.Atan2(forward.x, forward.z) * Mathf.Rad2Deg);
+                float yaw = Mathf.Atan2(forward.x, forward.z) * Mathf.Rad2Deg;
+                writer.Write(yaw);
                 writer.Write(animator == null ? 0f : Mathf.Clamp(animator.GetFloat(Actor.ANIM_PAR_MOVEMENT_X), -10f, 10f));
                 writer.Write(animator == null ? 0f : Mathf.Clamp(animator.GetFloat(Actor.ANIM_PAR_MOVEMENT_Y), -10f, 10f));
                 writer.Write(actor.dead || actor.activeWeapon == null || actor.activeWeapon is MountedWeapon
@@ -279,7 +282,16 @@ namespace Ravenfield.BotDiagnostics
                 {
                     if (!nativePoses.TryGetValue(animator, out NativeBonePose pose))
                         nativePoses.Add(animator, pose = new NativeBonePose(animator));
-                    pose.Write(writer);
+                    if (actor.ragdoll != null && actor.ragdoll.IsRenderingRagdollTransforms() &&
+                        pose.TryWriteRagdoll(writer, actor.ragdoll, position, Quaternion.Euler(0f, yaw, 0f)))
+                    {
+                        long nextRecord = snapshot.Position;
+                        snapshot.Position = recordStart;
+                        writer.Write(state | RealBotSnapshot.LiveRagdoll);
+                        snapshot.Position = nextRecord;
+                    }
+                    else
+                        pose.Write(writer);
                 }
             }
             Send(snapshot.GetBuffer(), (int)snapshot.Length);

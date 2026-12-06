@@ -1,8 +1,10 @@
 using System;
+using System.Collections;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using BepInEx.Logging;
+using HarmonyLib;
 using UnityEngine;
 
 namespace Ravenfield.BotDiagnostics
@@ -13,6 +15,9 @@ namespace Ravenfield.BotDiagnostics
         private const uint Motion = 0x32494656;
         private const uint State = 0x32534656;
         private const byte Ground = 1, HelicopterType = 2, Plane = 3, Rejected = 255;
+        private static readonly Action<Seat, bool> SetSeatHudVisibility =
+            AccessTools.MethodDelegate<Action<Seat, bool>>(AccessTools.DeclaredMethod(typeof(Seat),
+                "SetHUDVisibility", new[] { typeof(bool) }));
         private readonly UdpClient socket;
         private readonly IPEndPoint server;
         private readonly VehicleVisualLink visuals;
@@ -30,6 +35,7 @@ namespace Ravenfield.BotDiagnostics
         private float nextInputAt;
         private int clientVehicle;
         private Vehicle localVehicle;
+        private bool enteringGrantedSeat;
         private uint clientDriverCommand;
         private float lastDriverStateAt;
         private bool hasHostCommand;
@@ -58,6 +64,8 @@ namespace Ravenfield.BotDiagnostics
 
         public bool ClientDriving => clientVehicle != 0;
         public bool HostDriving => hostVehicleId != 0;
+        internal bool AllowLocalSeatEntry(Seat seat) =>
+            enteringGrantedSeat || seat == null || visuals?.IsManagedLocalVehicle(seat.vehicle) != true;
         public int NativeVehicleId(Vehicle vehicle) => vehicle != null && localVehicle == vehicle ? clientVehicle : 0;
         public string ClientNotice { get; private set; }
         public float NoticeUntil { get; private set; }
@@ -152,7 +160,7 @@ namespace Ravenfield.BotDiagnostics
                 if (localVehicle?.engine != null && power >= 0f && power <= 1f)
                     localVehicle.engine.power = power;
                 Seat driver = localVehicle?.seats?.Find(seat => seat != null && seat.IsDriverSeat());
-                if (driver == null || !player.EnterSeat(driver, false, true))
+                if (driver == null || !EnterGrantedSeat(player, driver))
                 {
                     if (localVehicle != null && player.seat != null && player.seat.vehicle == localVehicle)
                         player.LeaveSeat(false);
@@ -167,6 +175,8 @@ namespace Ravenfield.BotDiagnostics
                     return true;
                 }
                 clientVehicle = id;
+                if (visuals.IsFixedTurret(id) && driver.hud != null && player.controller is FpsActorController fps)
+                    player.StartCoroutine(RefreshSeatHud(player, driver, fps));
                 clientDriverCommand = sequence;
                 lastDriverStateAt = now;
                 commandPending = false;
@@ -186,6 +196,22 @@ namespace Ravenfield.BotDiagnostics
                 ReleaseClientVehicle(player);
             }
             return true;
+        }
+
+        private bool EnterGrantedSeat(Actor player, Seat driver)
+        {
+            enteringGrantedSeat = true;
+            try { return player.EnterSeat(driver, false, true); }
+            finally { enteringGrantedSeat = false; }
+        }
+
+        private static IEnumerator RefreshSeatHud(Actor player, Seat seat, FpsActorController controller)
+        {
+            yield return null;
+            if (player == null || seat == null || controller == null || player.seat != seat || seat.hud == null)
+                yield break;
+            seat.hud.SetActive(true);
+            SetSeatHudVisibility(seat, controller.cameraRenderOptions.renderHUD);
         }
 
         public bool ReceiveHost(ActorManager manager, Actor player, byte[] packet, IPEndPoint sender,

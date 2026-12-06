@@ -11,15 +11,22 @@ namespace Ravenfield.BotDiagnostics
         private Squad linkedSquad;
         private uint? lastSquadOrder;
 
-        internal enum SquadCommand { Recruit, Regroup, Move }
+        internal enum SquadCommand { Recruit, Regroup, Move, EnterVehicle, ExitVehicle }
+
+        internal void SendSquadVehicleOrder(SquadCommand command, Vehicle vehicle)
+        {
+            int id = vehicleVisuals?.SquadVehicleId(vehicle) ?? 0;
+            if (id != 0)
+                SendSquadCommand(command, Vector3.zero, Vector3.zero, id);
+        }
 
         internal bool IsLinkedSquadMember(Actor actor) =>
             actor != null && actor != remoteHostActor && linkedSquad != null &&
             linkedSquad.members.Contains(actor.controller);
 
-        internal bool SendSquadCommand(SquadCommand command, Vector3 point, Vector3 direction)
+        internal bool SendSquadCommand(SquadCommand command, Vector3 point, Vector3 direction, int vehicleId = 0)
         {
-            if (!isClient || clientLife == 0 || clientActor == null || pendingDamage.Count >= 128)
+            if (!isClient || clientLife == 0 || clientActor == null || pendingDamage.Count >= PendingDamageLimit)
                 return false;
             uint sequence = nextDamageSequence++;
             var packet = new byte[DamageClaimBytes];
@@ -35,6 +42,7 @@ namespace Ravenfield.BotDiagnostics
                 message.Write(direction.x);
                 message.Write(direction.y);
                 message.Write(direction.z);
+                message.Write(vehicleId);
             }
             pendingDamage.Add(sequence, new PendingDamage { Packet = packet, ExpiresAt = Time.realtimeSinceStartup + 3f });
             return true;
@@ -60,10 +68,22 @@ namespace Ravenfield.BotDiagnostics
                 return;
             if (command == SquadCommand.Regroup)
                 linkedSquad.Regroup();
-            else if (command == SquadCommand.Move && IsValidPosePosition(point))
+            else if (command == SquadCommand.Move && point.sqrMagnitude <= 100000000f)
             {
                 linkedSquad.Ungroup();
                 linkedSquad.PlayerOrderMoveTo(point);
+            }
+            else if (command == SquadCommand.EnterVehicle || command == SquadCommand.ExitVehicle)
+            {
+                int id = BitConverter.ToInt32(packet, 40);
+                Vehicle vehicle = activeManager?.vehicles?.Find(candidate => candidate != null &&
+                    candidate.GetInstanceID() == id && !candidate.dead);
+                if (vehicle == null || (vehicle.transform.position - player.Position()).sqrMagnitude > 40000f)
+                    return;
+                if (command == SquadCommand.ExitVehicle)
+                    linkedSquad.PlayerOrderExitVehicle(vehicle);
+                else if (linkedSquad.PlayerOrderEnterVehicle(vehicle))
+                    linkedSquad.PlayerSquadTakeOverSquadVehicle(vehicle);
             }
             else
                 return;
