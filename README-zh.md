@@ -1,6 +1,4 @@
-# Ravenfield FPS Solution （AI Slop)
-
-请注意，我不会再更新此专案，因为我根本不会Code，此专案诞生的原因是因为我实在受不了低帧数的问题，所以我借的别人的ChatGPT Plus来做此项目。目前状态还不能适配大多数Mutators模组，只是能跑起来而已，而且已经基本解决了帧数问题，还有一堆其它奇怪的问题，我已经无力维护。
+# Ravenfield FPS Solution （AI slop)
 
 需要两台电脑和两个拥有ravenfield的steam账号，一台用来当客户端，一台用来当伺服器端，让伺服器端来运算bot然后把数据传回客户端，类似于经典游戏伺服器的运作原理，从而解决了Ravenfield只允许单核心运算bot导致的低帧问题。
 
@@ -21,3 +19,6 @@ dotnet build Ravenfield.BotDiagnostics.csproj -c Release '-p:RavenfieldDir=X:\St
 ```
 
 输出位于 `bin/Release/net48/Ravenfield.BotDiagnostics.dll`。 `BotSender/` 和 `BotReceiver/` 是可选的命令列工具。
+
+我想说:
+我没任何code技能，我只是受够了这个游戏加多mods之后的低帧问题，才会做这个工具，我知道AI写的东西观感很恶劣，但是我不是能掌握写代码技能的人。抱歉之前说要放弃的想法，这个专案依靠我从我朋友那借的ChatGPT Pro来实现，如果他还愿意让我烧掉70%的用量来完善这个工具的话，我会继续尝试修补，如果他拒绝让我再使用的话，那我也没办法，此专案就不会更新。
